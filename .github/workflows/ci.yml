@@ -47,6 +47,7 @@ jobs:
           key: gremlins-v1-${{ runner.os }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}-${{ github.sha }}
           restore-keys: |
             gremlins-v1-${{ runner.os }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}-
+            gremlins-v1-${{ runner.os }}-
 
       - name: Run CI verification suite (critical mutation tier)
         if: github.event_name != 'schedule'
