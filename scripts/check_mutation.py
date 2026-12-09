@@ -25,6 +25,15 @@ DEFAULT_MIN_MUTATION_SCORE = 85.0
 DEFAULT_MUTANT_TIMEOUT_SECONDS = 120
 DEFAULT_MUTATION_WORKERS = min(os.cpu_count() or 4, 8)
 GREMLINS_JSON_REL = Path("coverage/gremlins/gremlins.json")
+_GIT_REPO_ENV_VARS: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -60,6 +69,24 @@ def _run_pytest(*args: str) -> int:
     return completed.returncode
 
 
+def _git_env_for_repo(repo_root: Path) -> dict[str, str]:
+    """Return subprocess env for git in repo_root, stripping foreign GIT_DIR/GIT_WORK_TREE."""
+    env = dict(os.environ)
+    raw_work_tree = env.get("GIT_WORK_TREE")
+    work_tree_matches = False
+    if raw_work_tree:
+        try:
+            work_tree_matches = Path(raw_work_tree).resolve() == repo_root.resolve()
+        except OSError:
+            work_tree_matches = False
+    if work_tree_matches:
+        return env
+    if raw_work_tree or (repo_root / ".git").is_dir():
+        for key in _GIT_REPO_ENV_VARS:
+            env.pop(key, None)
+    return env
+
+
 def _changed_files_since(diff_base: str) -> set[str]:
     """Return normalized POSIX paths changed between <diff_base>...HEAD, failing closed on error."""
     cleaned = diff_base.strip()
@@ -70,11 +97,12 @@ def _changed_files_since(diff_base: str) -> set[str]:
     if git_exe is None:
         msg = "git executable not found on PATH; cannot evaluate --diff-base."
         raise RuntimeError(msg)
-    cmd = [git_exe, "-c", "core.quotepath=false", "diff", "--name-only", f"{cleaned}...HEAD"]
+    cmd = [git_exe, "-c", "core.quotepath=false", "diff", "--name-only", f"{cleaned}...HEAD", "--"]
     try:
         completed = subprocess.run(  # noqa: S603
             cmd,
             cwd=REPO_ROOT,
+            env=_git_env_for_repo(REPO_ROOT),
             capture_output=True,
             text=True,
             check=False,
@@ -102,7 +130,9 @@ def _resolve_effective_targets(
     resolved = resolve_mutation_targets(tier=tier, targets=targets)
     if diff_base is None:
         return resolved
-    candidates = tuple(item.strip() for item in resolved.split(",") if item.strip())
+    candidates = tuple(
+        item.strip().replace("\\", "/") for item in resolved.split(",") if item.strip()
+    )
     changed_files = _changed_files_since(diff_base)
     matched = tuple(target for target in candidates if target in changed_files)
     ref_label = diff_base.strip()

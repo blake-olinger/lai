@@ -106,7 +106,7 @@ cmd = "python scripts/check_mutation.py --tier critical --min-score ${LAI_MIN_MU
 [tool.poe.tasks.mutate-diff]
 help = "Run clean-room diff-scoped critical-tier mutation tests (PR gate)"
 env = { LAI_DIFF_BASE = { default = "origin/main" } }
-cmd = "python scripts/check_mutation.py --tier critical --diff-base ${LAI_DIFF_BASE} --no-cache --min-score ${LAI_MIN_MUTATION_SCORE}"
+cmd = 'python scripts/check_mutation.py --tier critical --diff-base="${LAI_DIFF_BASE}" --no-cache --min-score "${LAI_MIN_MUTATION_SCORE}"'
 
 [tool.poe.tasks.mutate-full]
 help = "Run clean-room full-tier mutation tests (scheduled/release gate)"

@@ -37,12 +37,29 @@ def _write_report(path: Path, payload: object) -> None:
         path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+_ISOLATED_GIT_STRIP_KEYS: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+)
+
+
 def _run_git(repo: Path, *args: str) -> None:
     git_exe = shutil.which("git")
     assert git_exe is not None
+    env = {k: v for k, v in os.environ.items() if k not in _ISOLATED_GIT_STRIP_KEYS}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
     completed = subprocess.run(  # noqa: S603
         [git_exe, *args],
         cwd=repo,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -429,6 +446,60 @@ def test_diff_base_real_git_repo_merge_base_diff(
     assert len(recorded) == 1
     # Triple-dot main...HEAD excludes main's edit to scopes.py and mutates only keys.py.
     assert "--gremlin-targets=src/lai/security/keys.py" in recorded[0]
+
+
+def test_diff_base_ignores_foreign_worktree_git_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Foreign GIT_DIR/GIT_WORK_TREE env vars do not pollute diff resolution or temp repos."""
+    foreign_repo = tmp_path / "foreign"
+    target_repo = tmp_path / "target"
+    foreign_repo.mkdir()
+    target_repo.mkdir()
+
+    _run_git(foreign_repo, "init", "-b", "main")
+    _run_git(foreign_repo, "config", "user.email", "foreign@example.com")
+    _run_git(foreign_repo, "config", "user.name", "Foreign")
+    (foreign_repo / "README.md").write_text("foreign\n", encoding="utf-8")
+    _run_git(foreign_repo, "add", "README.md")
+    _run_git(foreign_repo, "commit", "-m", "foreign init")
+    foreign_config_before = (foreign_repo / ".git" / "config").read_text(encoding="utf-8")
+
+    # Simulate running pytest inside a linked git worktree container whose env points elsewhere.
+    monkeypatch.setenv("GIT_DIR", str(foreign_repo / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(foreign_repo))
+
+    _run_git(target_repo, "init", "-b", "main")
+    _run_git(target_repo, "config", "user.email", "target@example.com")
+    _run_git(target_repo, "config", "user.name", "Target")
+    keys_file = target_repo / "src/lai/security/keys.py"
+    keys_file.parent.mkdir(parents=True, exist_ok=True)
+    keys_file.write_text("A = 1\n", encoding="utf-8")
+    _run_git(target_repo, "add", ".")
+    _run_git(target_repo, "commit", "-m", "base")
+    _run_git(target_repo, "checkout", "-b", "feature")
+    keys_file.write_text("A = 2\n", encoding="utf-8")
+    _run_git(target_repo, "add", "src/lai/security/keys.py")
+    _run_git(target_repo, "commit", "-m", "touch keys")
+
+    monkeypatch.setattr(check_mutation, "REPO_ROOT", target_repo)
+    recorded: list[tuple[str, ...]] = []
+
+    def _fake_run(*args: str) -> int:
+        recorded.append(args)
+        _write_report(
+            target_repo / check_mutation.GREMLINS_JSON_REL,
+            {"summary": {"total": 10, "zapped": 9, "pardoned": 0, "percentage": 90.0}},
+        )
+        return 0
+
+    monkeypatch.setattr(check_mutation, "_run_pytest", _fake_run)
+    rc = check_mutation.run_mutation_gate(tier="critical", diff_base="main", use_cache=False)
+    assert rc == 0
+    assert len(recorded) == 1
+    assert "--gremlin-targets=src/lai/security/keys.py" in recorded[0]
+    assert (foreign_repo / ".git" / "config").read_text(encoding="utf-8") == foreign_config_before
 
 
 def test_isolated_temp_env_sets_and_restores_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
