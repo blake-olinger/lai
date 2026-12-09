@@ -15,13 +15,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts._mutation_cache import (  # noqa: E402
-    compute_tree_fingerprint,
-    is_ci_environment,
-    read_valid_stamp,
-    resolve_tier_key,
-    write_passing_stamp,
-)
 from scripts._mutation_targets import (  # noqa: E402
     MutationTier,
     isolated_temp_env,
@@ -32,6 +25,15 @@ DEFAULT_MIN_MUTATION_SCORE = 85.0
 DEFAULT_MUTANT_TIMEOUT_SECONDS = 120
 DEFAULT_MUTATION_WORKERS = min(os.cpu_count() or 4, 8)
 GREMLINS_JSON_REL = Path("coverage/gremlins/gremlins.json")
+_GIT_REPO_ENV_VARS: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -65,6 +67,88 @@ def _run_pytest(*args: str) -> int:
     sys.stdout.flush()
     completed = subprocess.run(cmd, cwd=REPO_ROOT, check=False)  # noqa: S603
     return completed.returncode
+
+
+def _git_env_for_repo(repo_root: Path) -> dict[str, str]:
+    """Return subprocess env for git in repo_root, stripping foreign GIT_DIR/GIT_WORK_TREE."""
+    env = dict(os.environ)
+    raw_work_tree = env.get("GIT_WORK_TREE")
+    work_tree_matches = False
+    if raw_work_tree:
+        try:
+            work_tree_matches = Path(raw_work_tree).resolve() == repo_root.resolve()
+        except OSError:
+            work_tree_matches = False
+    if work_tree_matches:
+        return env
+    if raw_work_tree or (repo_root / ".git").is_dir():
+        for key in _GIT_REPO_ENV_VARS:
+            env.pop(key, None)
+    return env
+
+
+def _changed_files_since(diff_base: str) -> set[str]:
+    """Return normalized POSIX paths changed between <diff_base>...HEAD, failing closed on error."""
+    cleaned = diff_base.strip()
+    if not cleaned or cleaned.startswith("-"):
+        msg = f"Invalid --diff-base git ref: {diff_base!r}"
+        raise RuntimeError(msg)
+    git_exe = shutil.which("git")
+    if git_exe is None:
+        msg = "git executable not found on PATH; cannot evaluate --diff-base."
+        raise RuntimeError(msg)
+    cmd = [git_exe, "-c", "core.quotepath=false", "diff", "--name-only", f"{cleaned}...HEAD", "--"]
+    try:
+        completed = subprocess.run(  # noqa: S603
+            cmd,
+            cwd=REPO_ROOT,
+            env=_git_env_for_repo(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        msg = f"Failed to execute git diff against {cleaned!r}: {exc}"
+        raise RuntimeError(msg) from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).strip()
+        suffix = detail or f"exit code {completed.returncode}"
+        msg = f"Failed to resolve git diff against {cleaned!r}: {suffix}"
+        raise RuntimeError(msg)
+    return {
+        line.strip().replace("\\", "/") for line in completed.stdout.splitlines() if line.strip()
+    }
+
+
+def _resolve_effective_targets(
+    *,
+    tier: MutationTier,
+    targets: str | None,
+    diff_base: str | None,
+) -> str | None:
+    """Resolve final comma-separated mutation targets, returning None when diff-scoped skips."""
+    resolved = resolve_mutation_targets(tier=tier, targets=targets)
+    if diff_base is None:
+        return resolved
+    candidates = tuple(
+        item.strip().replace("\\", "/") for item in resolved.split(",") if item.strip()
+    )
+    changed_files = _changed_files_since(diff_base)
+    matched = tuple(target for target in candidates if target in changed_files)
+    ref_label = diff_base.strip()
+    if not matched:
+        sys.stdout.write(
+            f"Skipping mutation testing ({tier} tier): no mutation targets modified since "
+            f"{ref_label} ({len(changed_files)} file(s) changed).\n"
+        )
+        sys.stdout.flush()
+        return None
+    sys.stdout.write(
+        f"Diff-scoped mutation ({tier} tier vs {ref_label}): mutating "
+        f"{len(matched)}/{len(candidates)} target(s): {', '.join(matched)}\n"
+    )
+    sys.stdout.flush()
+    return ",".join(matched)
 
 
 def _cleanup_generated_coverage_dir(*, existed_before: bool) -> None:
@@ -175,49 +259,29 @@ def _build_gremlins_args(
     return tuple(args)
 
 
-def _try_stamp_hit(tier_key: str, fingerprint: str) -> bool:
-    """Return True and log summary when a passing local tree-hash stamp matches."""
-    stamp = read_valid_stamp(REPO_ROOT, tier_key=tier_key, fingerprint=fingerprint)
-    if stamp is None:
-        return False
-    zapped = stamp.get("zapped", "?")
-    total = stamp.get("total", "?")
-    pct = stamp.get("percentage", 0.0)
-    pct_str = f"{pct:.2f}%" if isinstance(pct, (int, float)) else str(pct)
-    sys.stdout.write(
-        f"Mutation stamp hit ({tier_key}: {zapped}/{total} zapped, {pct_str}) "
-        "— tree unchanged since last passing run.\n"
-    )
-    sys.stdout.flush()
-    return True
-
-
 def run_mutation_gate(  # noqa: PLR0913
     targets: str | None = None,
     *,
     tier: MutationTier = "critical",
+    diff_base: str | None = None,
     min_score: float = DEFAULT_MIN_MUTATION_SCORE,
     workers: int = DEFAULT_MUTATION_WORKERS,
     mutant_timeout: int = DEFAULT_MUTANT_TIMEOUT_SECONDS,
     use_cache: bool = True,
     clear_cache: bool = False,
-    use_stamp: bool | None = None,
 ) -> int:
     """Run pytest-gremlins against resolved targets and enforce the minimum mutation score."""
-    resolved_targets = resolve_mutation_targets(tier=tier, targets=targets)
-    effective_stamp = (not is_ci_environment()) if use_stamp is None else use_stamp
-    tier_key = resolve_tier_key(tier, targets)
-    fingerprint: str | None = None
-
-    if use_cache and effective_stamp:
-        fingerprint = compute_tree_fingerprint(
-            REPO_ROOT,
-            resolved_targets=resolved_targets,
-            min_score=min_score,
-            mutant_timeout=mutant_timeout,
+    try:
+        resolved_targets = _resolve_effective_targets(
+            tier=tier,
+            targets=targets,
+            diff_base=diff_base,
         )
-        if not clear_cache and _try_stamp_hit(tier_key, fingerprint):
-            return 0
+    except RuntimeError as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
+        return 1
+    if resolved_targets is None:
+        return 0
 
     existed_before = (REPO_ROOT / "coverage").exists()
     report_path = REPO_ROOT / GREMLINS_JSON_REL
@@ -230,21 +294,13 @@ def run_mutation_gate(  # noqa: PLR0913
     )
     with isolated_temp_env():
         rc = _run_pytest(*pytest_args)
-    metrics: tuple[int, int, float] | None = None
     if rc == 0:
-        rc, metrics = _evaluate_gremlins_metrics(report_path, min_score)
+        rc, _ = _evaluate_gremlins_metrics(report_path, min_score)
     if rc != 0:
         if report_path.exists():
             sys.stderr.write(f"Preserving mutation report at {report_path} for inspection.\n")
         return rc
     _cleanup_generated_coverage_dir(existed_before=existed_before)
-    if use_cache and effective_stamp and fingerprint is not None and metrics is not None:
-        write_passing_stamp(
-            REPO_ROOT,
-            tier_key=tier_key,
-            fingerprint=fingerprint,
-            metrics=metrics,
-        )
     return 0
 
 
@@ -263,6 +319,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--targets",
         default=None,
         help="Optional comma-separated source targets override for pytest-gremlins.",
+    )
+    parser.add_argument(
+        "--diff-base",
+        default=None,
+        help=(
+            "Optional git ref (e.g. origin/main) to scope mutation targets to files "
+            "changed in <ref>...HEAD."
+        ),
     )
     parser.add_argument(
         "--min-score",
@@ -286,19 +350,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-cache",
         action="store_true",
         default=_env_bool("LAI_MUTATION_NO_CACHE", False),
-        help="Disable pytest-gremlins incremental cache and local tree-hash stamp.",
+        help="Disable pytest-gremlins incremental cache.",
     )
     parser.add_argument(
         "--clear-cache",
         action="store_true",
         default=False,
-        help="Clear the pytest-gremlins incremental cache and ignore any existing stamp.",
-    )
-    parser.add_argument(
-        "--no-stamp",
-        action="store_true",
-        default=_env_bool("LAI_MUTATION_NO_STAMP", False),
-        help="Skip local tree-hash stamp short-circuiting while keeping --gremlin-cache.",
+        help="Clear the pytest-gremlins incremental cache before running.",
     )
     return parser
 
@@ -306,16 +364,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     """Parse CLI arguments and run the mutation gate."""
     args = build_parser().parse_args()
-    use_stamp: bool | None = False if cast("bool", args.no_stamp) else None
     return run_mutation_gate(
         targets=cast("str | None", args.targets),
         tier=cast("MutationTier", args.tier),
+        diff_base=cast("str | None", args.diff_base),
         min_score=cast("float", args.min_score),
         workers=cast("int", args.workers),
         mutant_timeout=cast("int", args.mutant_timeout),
         use_cache=not cast("bool", args.no_cache),
         clear_cache=cast("bool", args.clear_cache),
-        use_stamp=use_stamp,
     )
 
 

@@ -1,0 +1,141 @@
+# Task definitions included from pyproject.toml ([tool.poe] include = "tasks.toml").
+# Intentionally omitted from docker/ci.Dockerfile so task edits never invalidate image layers.
+
+[tool.poe.env]
+LAI_COV_FAIL_UNDER.default = "90"
+LAI_MIN_MUTATION_SCORE.default = "85.0"
+LAI_MUTANT_TIMEOUT.default = "120"
+FORCE_COLOR.default = "1"
+
+[tool.poe.tasks.fmt]
+help = "Autofix lint issues and format source, tests, and scripts with ruff"
+sequence = [
+    { cmd = "ruff check --fix src tests scripts" },
+    { cmd = "ruff format src tests scripts" },
+]
+
+[tool.poe.tasks.lint]
+help = "Run ruff lint, format check, and 600-line file size guard"
+sequence = [
+    { cmd = "ruff check src tests scripts" },
+    { cmd = "ruff format --check src tests scripts" },
+    { cmd = "python scripts/check_file_sizes.py" },
+]
+
+[tool.poe.tasks.typecheck]
+help = "Run basedpyright (strict) and mypy (strict)"
+sequence = [
+    { cmd = "basedpyright src tests scripts" },
+    { cmd = "mypy src tests scripts" },
+]
+
+[tool.poe.tasks.boundaries]
+help = "Check architectural layer and independence contracts"
+cmd = "lint-imports"
+
+[tool.poe.tasks.schema]
+help = "Validate checked-in OpenAPI 3.1 schema and Markdown reference"
+cmd = "python scripts/export_openapi.py --check"
+
+[tool.poe.tasks.openapi]
+help = "Export validated OpenAPI 3.1 schema and Markdown API reference"
+cmd = "python scripts/export_openapi.py"
+
+[tool.poe.tasks.docs]
+help = "Build static Scalar OpenAPI documentation site"
+cmd = "python scripts/build_pages_docs.py --output-dir site"
+
+[tool.poe.tasks.build]
+help = "Build sdist and wheel without local source overrides"
+cmd = "uv build --no-sources"
+
+[tool.poe.tasks.bump]
+help = "Bump SemVer version and sync lockfile and OpenAPI docs"
+cmd = "python scripts/bump_version.py"
+
+[tool.poe.tasks.update]
+help = "Upgrade locked dependencies respecting exclude-newer cooldown"
+cmd = "uv lock --upgrade"
+
+[tool.poe.tasks.test]
+help = "Run unit and integration tests with branch coverage threshold"
+cmd = "pytest tests/unit tests/integration -v --cov=lai --cov-branch --cov-fail-under=${LAI_COV_FAIL_UNDER}"
+
+[tool.poe.tasks.test-hardware]
+help = "Run opt-in hardware tests against live ONNX models and local binaries (native CUDA host)"
+cmd = "pytest tests/hardware -m hardware -v"
+
+[tool.poe.tasks.e2e-smoke]
+help = "Run live end-to-end smoke suite against a running LAI server (native CUDA host)"
+cmd = "python scripts/live_e2e_smoke.py"
+
+[tool.poe.tasks.serve]
+help = "Start the LAI FastAPI server (native Linux/WSL2 CUDA host)"
+cmd = "python -m lai.cli serve"
+
+[tool.poe.tasks."secrets:staged"]
+help = "Scan staged git changes for secrets with gitleaks"
+cmd = "gitleaks protect --staged --redact --no-banner"
+
+[tool.poe.tasks.secrets]
+help = "Scan full git history for secrets with gitleaks"
+cmd = "gitleaks git --redact --no-banner ."
+
+[tool.poe.tasks."security:bandit"]
+help = "Run ruff Bandit (S) security checks on src and scripts"
+cmd = "ruff check --select S src scripts"
+
+[tool.poe.tasks.audit]
+help = "Audit locked Python dependencies with pre-baked isolated pip-audit"
+shell = """
+set -eu
+req_file="$(mktemp "${TMPDIR:-/tmp}/lai-requirements.XXXXXX.txt")"
+trap 'rm -f "${req_file}"' EXIT
+uv export --quiet --frozen --no-emit-project --format requirements.txt -o "${req_file}"
+/opt/pip-audit-venv/bin/python -m pip_audit --disable-pip -r "${req_file}"
+"""
+
+[tool.poe.tasks.security]
+help = "Run full security suite (secrets, Bandit lint, dependency audit)"
+parallel = ["secrets", "security:bandit", "audit"]
+
+[tool.poe.tasks.mutate]
+help = "Run local critical-tier mutation tests with incremental cache"
+cmd = "python scripts/check_mutation.py --tier critical --min-score ${LAI_MIN_MUTATION_SCORE}"
+
+[tool.poe.tasks.mutate-diff]
+help = "Run clean-room diff-scoped critical-tier mutation tests (PR gate)"
+env = { LAI_DIFF_BASE = { default = "origin/main" } }
+cmd = 'python scripts/check_mutation.py --tier critical --diff-base="${LAI_DIFF_BASE}" --no-cache --min-score "${LAI_MIN_MUTATION_SCORE}"'
+
+[tool.poe.tasks.mutate-full]
+help = "Run clean-room full-tier mutation tests (scheduled/release gate)"
+cmd = "python scripts/check_mutation.py --tier full --no-cache --min-score ${LAI_MIN_MUTATION_SCORE}"
+
+[tool.poe.tasks.pre-commit]
+help = "Fast pre-commit validation gate"
+parallel = ["lint", "secrets:staged"]
+
+[tool.poe.tasks.pre-push]
+help = "Fast offline pre-push validation gate"
+parallel = ["typecheck", "boundaries", "schema", "test"]
+
+[tool.poe.tasks.ci-fast]
+help = "Parallel non-mutation verification suite (lint, types, boundaries, schema, build, test, security, docs)"
+parallel = ["lint", "typecheck", "boundaries", "schema", "build", "test", "security", "docs"]
+
+[tool.poe.tasks.ci]
+help = "Canonical PR verification gate (fast checks + diff-scoped mutation)"
+sequence = ["ci-fast", "mutate-diff"]
+
+[tool.poe.tasks.ci-pr]
+help = "PR verification gate (fast checks + diff-scoped mutation)"
+sequence = ["ci-fast", "mutate-diff"]
+
+[tool.poe.tasks.ci-scheduled]
+help = "Scheduled verification gate (fast checks + full-tier mutation)"
+sequence = ["ci-fast", "mutate-full"]
+
+[tool.poe.tasks.release-check]
+help = "Full release verification gate (fast checks + full-tier mutation)"
+sequence = ["ci-fast", "mutate-full"]

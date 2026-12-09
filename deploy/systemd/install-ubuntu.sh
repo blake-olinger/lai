@@ -3,11 +3,6 @@
 set -euo pipefail
 umask 022
 
-# renovate: datasource=github-releases depName=jdx/mise
-MISE_VERSION="2026.11.7"
-MISE_SHA256_AMD64="3198a5ed5716ca8c17ecfc54521e2769d6cacbf2d13f24f0c2f9706620ec0024"
-MISE_SHA256_ARM64="b8de6c8e7aa85752a6a2368df32393552a2d8947b6f4072ecd29a1ad972e5c40"
-
 # renovate: datasource=github-releases depName=astral-sh/uv
 UV_VERSION="0.13.0"
 UV_SHA256_AMD64="1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154"
@@ -39,8 +34,8 @@ usage() {
   cat <<'EOF'
 Usage: sudo bash install-ubuntu.sh [OPTIONS]
 
-Idempotently provisions the `lai` service user, FHS directories, pinned `mise`
-and `uv` binaries under /usr/local/bin, managed Python 3.13 under
+Idempotently provisions the `lai` service user, FHS directories, pinned `uv`
+binary under /usr/local/bin, managed Python 3.13 under
 /opt/lai/python, systemd units, and optionally bootstraps the initial release
 slot under /opt/lai/releases/v<version> with an atomic /opt/lai/current symlink.
 
@@ -146,45 +141,6 @@ EOF
     chmod 0640 /etc/lai/lai.env
     chown root:lai /etc/lai/lai.env
   fi
-}
-
-install_pinned_mise() {
-  if command -v mise >/dev/null 2>&1; then
-    local installed_version
-    installed_version="$(mise --version | awk '{print $1}')"
-    if [[ "${installed_version}" == "${MISE_VERSION}" ]]; then
-      echo "mise ${MISE_VERSION} is already installed."
-      return 0
-    fi
-  fi
-
-  local arch mise_arch mise_sha tmp_dir archive
-  arch="$(dpkg --print-architecture)"
-  case "${arch}" in
-    amd64)
-      mise_arch="x64"
-      mise_sha="${MISE_SHA256_AMD64}"
-      ;;
-    arm64)
-      mise_arch="arm64"
-      mise_sha="${MISE_SHA256_ARM64}"
-      ;;
-    *)
-      echo "ERROR: Unsupported architecture for pinned mise binary: ${arch}" >&2
-      exit 1
-      ;;
-  esac
-
-  tmp_dir="$(mktemp -d)"
-  _CLEANUP_PATHS+=("${tmp_dir}")
-  archive="${tmp_dir}/mise-v${MISE_VERSION}-linux-${mise_arch}.tar.gz"
-  curl -fsSL \
-    "https://github.com/jdx/mise/releases/download/v${MISE_VERSION}/mise-v${MISE_VERSION}-linux-${mise_arch}.tar.gz" \
-    -o "${archive}"
-  echo "${mise_sha}  ${archive}" | sha256sum -c -
-  tar -xzf "${archive}" -C "${tmp_dir}" mise/bin/mise
-  install -m 0755 -o root -g root "${tmp_dir}/mise/bin/mise" /usr/local/bin/mise
-  echo "Installed mise ${MISE_VERSION} to /usr/local/bin/mise."
 }
 
 install_pinned_uv_and_python() {
@@ -383,7 +339,6 @@ install_systemd_units() {
 
 ensure_service_user
 ensure_fhs_directories
-install_pinned_mise
 install_pinned_uv_and_python
 bootstrap_initial_slot
 install_systemd_units

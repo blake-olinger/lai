@@ -30,3 +30,4 @@ config/config.yaml
 deploy/cloudflared/config.yml
 dist/
 site/
+compose.override.yaml

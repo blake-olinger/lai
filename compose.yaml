@@ -1,0 +1,34 @@
+services:
+  ci:
+    image: lai-ci:local
+    build:
+      context: .
+      dockerfile: docker/ci.Dockerfile
+    init: true
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+      - uv-cache:/cache/uv
+      - mypy-cache:/workspace/.mypy_cache
+      - ruff-cache:/workspace/.ruff_cache
+      - pytest-cache:/workspace/.pytest_cache
+      - gremlins-cache:/workspace/.gremlins_cache
+      - import-linter-cache:/workspace/.import_linter_cache
+    environment:
+      - UV_CACHE_DIR=/cache/uv
+      - CI
+      - LAI_COV_FAIL_UNDER
+      - LAI_MIN_MUTATION_SCORE
+      - LAI_MUTANT_TIMEOUT
+      - LAI_DIFF_BASE
+      - RELEASE_TAG
+      - HOST_UID
+      - HOST_GID
+
+volumes:
+  uv-cache:
+  mypy-cache:
+  ruff-cache:
+  pytest-cache:
+  gremlins-cache:
+  import-linter-cache:

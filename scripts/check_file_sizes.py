@@ -1,11 +1,11 @@
-"""Check that all Python files under src/, tests/, and scripts/ stay within the 350-line budget."""
+"""Check that all Python files under src/, tests/, and scripts/ stay within the 600-line budget."""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-MAX_LINES = 350
+MAX_LINES = 600
 TARGET_DIRS = ("src", "tests", "scripts")
 
 

@@ -1,7 +1,6 @@
 # Local AI Platform (LAI)
 
 [![CI](https://github.com/blake-olinger/lai/actions/workflows/ci.yml/badge.svg)](https://github.com/blake-olinger/lai/actions/workflows/ci.yml)
-[![Security](https://github.com/blake-olinger/lai/actions/workflows/security.yml/badge.svg)](https://github.com/blake-olinger/lai/actions/workflows/security.yml)
 [![Docs](https://github.com/blake-olinger/lai/actions/workflows/docs.yml/badge.svg)](https://blake-olinger.github.io/lai/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
@@ -39,19 +38,24 @@ Named Tunnels or Nginx / Azure Application Gateway.
 
 ## Prerequisites & Installation (Linux / Ubuntu 24.04 or WSL2 Ubuntu)
 
-- **Ubuntu 24.04 LTS** (bare-metal, Azure GPU VM, or WSL2 Ubuntu for local development)
-- **[`mise`](https://mise.jdx.dev/)** (single source of truth in [`mise.toml`](mise.toml) for Python
-  `3.13`, `uv`, and `gitleaks`)
-- **Docker** (used for identical local and CI verification via `scripts/run-in-container.sh`)
-- **NVIDIA GPU + CUDA drivers** (for local `llama.cpp` GPU inference; `lai models setup`
+- **Docker** + **Docker Compose v2** (runs identical local and CI verification via
+  `docker compose run --rm ci <task>` on Windows, macOS, or Linux)
+- **Ubuntu 24.04 LTS** (bare-metal, Azure GPU VM, or WSL2 Ubuntu) with [`uv`](https://docs.astral.sh/uv/)
+  and **NVIDIA GPU + CUDA drivers** for local `llama.cpp` GPU inference (`lai models setup`
   auto-selects CUDA `13.5` or `12.8`)
 
-Install toolchain and locked dependencies:
+Enable git hooks and build the shared Ubuntu 24.04 validation container:
 
 ```bash
-mise trust && mise install
-mise run setup
-mise run hooks
+git config core.hooksPath .githooks
+docker compose build
+```
+
+For native Linux/WSL2 GPU runtime (`lai serve`, `test-hardware`, `e2e-smoke`), sync the host Python
+environment with `uv`:
+
+```bash
+uv sync --locked
 ```
 
 Copy the example configuration to customize settings:
@@ -159,8 +163,9 @@ Startup validation fails closed:
 LAI ships production-hardened Linux systemd units (`deploy/systemd/`), Cloudflare Named Tunnel
 overlays (`deploy/cloudflare/`), and Azure Ubuntu VM + Nginx + Entra ID overlays (`deploy/azure/`).
 
-- **Dev (WSL2 Ubuntu)**: Local development and identical containerized CI verification via
-  `bash scripts/run-in-container.sh pre-commit` and `bash scripts/run-in-container.sh pre-push`.
+- **Dev (Docker Compose + Optional WSL2 Ubuntu GPU Host)**: Identical containerized verification via
+  `docker compose run --rm ci pre-commit`, `docker compose run --rm ci pre-push`, and
+  `docker compose run --rm ci ci-pr`; native Linux/WSL2 `uv` for CUDA inference.
 - **Test (Headless Ubuntu + Cloudflare Named Tunnel)**: Systemd-managed `lai.service` +
   `cloudflared.service` with `trust_cloudflare_headers: true` and `trusted_proxy_cidrs`.
 - **Prod (Azure Ubuntu VM + Nginx / Application Gateway + Entra ID)**: FHS layout under `/opt/lai`,

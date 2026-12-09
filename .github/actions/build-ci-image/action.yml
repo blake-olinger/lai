@@ -1,0 +1,18 @@
+name: Build LAI CI Container
+description: Build and load the shared Ubuntu 24.04 LAI validation container with GitHub Actions layer caching.
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+    - name: Build shared Linux validation container
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: .
+        file: docker/ci.Dockerfile
+        load: true
+        tags: lai-ci:local
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
