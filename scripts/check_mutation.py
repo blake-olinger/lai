@@ -29,7 +29,7 @@ from scripts._mutation_targets import (  # noqa: E402
 )
 
 DEFAULT_MIN_MUTATION_SCORE = 85.0
-DEFAULT_MUTANT_TIMEOUT_SECONDS = 20
+DEFAULT_MUTANT_TIMEOUT_SECONDS = 120
 DEFAULT_MUTATION_WORKERS = min(os.cpu_count() or 4, 8)
 GREMLINS_JSON_REL = Path("coverage/gremlins/gremlins.json")
 

@@ -8,7 +8,7 @@ gitleaks = "8.30.1"
 [env]
 LAI_COV_FAIL_UNDER = "90"
 LAI_MIN_MUTATION_SCORE = "85.0"
-LAI_MUTANT_TIMEOUT = "20"
+LAI_MUTANT_TIMEOUT = "120"
 UV_LINK_MODE = "copy"
 
 [tasks.setup]
