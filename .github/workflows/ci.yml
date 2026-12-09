@@ -1,14 +1,12 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
     branches:
       - main
   schedule:
     - cron: "0 4 * * 1"
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -25,70 +23,25 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          fetch-depth: 0
 
       - name: Build shared Linux validation container
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: docker/ci.Dockerfile
-          load: true
-          tags: lai-ci:local
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+        uses: ./.github/actions/build-ci-image
 
-      - name: Restore pytest-gremlins incremental cache
-        if: github.event_name != 'schedule'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .gremlins_cache
-          key: gremlins-v1-${{ runner.os }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}-${{ github.sha }}
-          restore-keys: |
-            gremlins-v1-${{ runner.os }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}-
-            gremlins-v1-${{ runner.os }}-
-
-      - name: Run CI verification suite (critical mutation tier)
-        if: github.event_name != 'schedule'
+      - name: Run PR verification suite (fast checks + diff-scoped mutation)
+        if: github.event_name == 'pull_request'
+        env:
+          LAI_DIFF_BASE: origin/${{ github.base_ref }}
         run: |
-          docker run --rm --init \
-            -v "${{ github.workspace }}:/workspace" \
-            -w /workspace \
+          docker compose run --rm -T \
             -e CI=true \
-            -e LAI_IN_CONTAINER=1 \
-            -e UV_PROJECT_ENVIRONMENT=/opt/lai-venv \
-            -e HOST_UID="$(id -u)" \
-            -e HOST_GID="$(id -g)" \
-            lai-ci:local \
-            bash -lc '
-              set -euo pipefail
-              trap "chown -R \"${HOST_UID}:${HOST_GID}\" .gremlins_cache 2>/dev/null || true" EXIT
-              git config --global --add safe.directory /workspace
-              uv pip install --python /opt/lai-venv/bin/python --no-deps -e /workspace >/dev/null
-              export UV_NO_SYNC=1
-              mise run ci
-            '
+            -e LAI_DIFF_BASE \
+            ci ci-pr
 
-      - name: Run scheduled verification suite (full mutation tier)
-        if: github.event_name == 'schedule'
+      - name: Run scheduled verification suite (full checks + full-tier mutation)
+        if: github.event_name != 'pull_request'
         run: |
-          docker run --rm --init \
-            -v "${{ github.workspace }}:/workspace" \
-            -w /workspace \
-            -e LAI_IN_CONTAINER=1 \
-            -e UV_PROJECT_ENVIRONMENT=/opt/lai-venv \
-            lai-ci:local \
-            bash -lc '
-              set -euo pipefail
-              git config --global --add safe.directory /workspace
-              uv pip install --python /opt/lai-venv/bin/python --no-deps -e /workspace >/dev/null
-              export UV_NO_SYNC=1
-              mise run lint
-              mise run typecheck
-              mise run boundaries
-              mise run schema
-              mise run build
-              mise run test
-              mise run mutate-full
-            '
+          docker compose run --rm -T \
+            -e CI=true \
+            ci ci-scheduled

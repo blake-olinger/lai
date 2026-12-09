@@ -20,45 +20,26 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
       - name: Build shared Linux validation container
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: docker/ci.Dockerfile
-          load: true
-          tags: lai-ci:local
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+        uses: ./.github/actions/build-ci-image
 
       - name: Verify release tag, run release-check, and assemble checksummed artifacts
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          docker run --rm --init \
-            -v "${{ github.workspace }}:/workspace" \
-            -w /workspace \
-            -e LAI_IN_CONTAINER=1 \
-            -e UV_PROJECT_ENVIRONMENT=/opt/lai-venv \
-            -e RELEASE_TAG="${RELEASE_TAG}" \
+          docker compose run --rm -T \
+            -e CI=true \
+            -e RELEASE_TAG \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
-            lai-ci:local \
-            bash -lc '
-              set -euo pipefail
-              git config --global --add safe.directory /workspace
-              uv pip install --python /opt/lai-venv/bin/python --no-deps -e /workspace >/dev/null
-              export UV_NO_SYNC=1
-              uv run python scripts/bump_version.py --check-tag "${RELEASE_TAG}"
+            ci --raw bash -euo pipefail -c '
+              python scripts/bump_version.py --check-tag "${RELEASE_TAG}"
               rm -rf dist
-              mise run release-check
+              poe release-check
               uv export --frozen --no-dev --no-emit-project --format requirements.txt -o dist/requirements-lock.txt
               grep -q -- "--hash=sha256:" dist/requirements-lock.txt
-              uv run python scripts/export_openapi.py --output dist/openapi.json --markdown-output dist/api-reference.md
+              python scripts/export_openapi.py --output dist/openapi.json --markdown-output dist/api-reference.md
               (cd dist && sha256sum * > SHA256SUMS.txt)
-              chown -R "${HOST_UID}:${HOST_GID}" dist site
             '
 
       - name: Publish GitHub Release

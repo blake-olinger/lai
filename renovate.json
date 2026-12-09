@@ -27,11 +27,6 @@
       "/^\\.github/tools/pip-audit/pyproject\\.toml$/"
     ]
   },
-  "mise": {
-    "managerFilePatterns": [
-      "/^mise\\.toml$/"
-    ]
-  },
   "dockerfile": {
     "managerFilePatterns": [
       "/^docker/ci\\.Dockerfile$/"
@@ -39,7 +34,8 @@
   },
   "github-actions": {
     "managerFilePatterns": [
-      "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      "/^\\.github/workflows/[^/]+\\.ya?ml$/",
+      "/^\\.github/actions/[^/]+/action\\.ya?ml$/"
     ]
   },
   "customManagers": [
@@ -67,18 +63,6 @@
       "depNameTemplate": "ggml-org/llama.cpp",
       "datasourceTemplate": "github-releases",
       "versioningTemplate": "regex:^b(?<major>\\d+)$"
-    },
-    {
-      "customType": "regex",
-      "description": "Track pinned mise binary version in docker/ci.Dockerfile and deploy/systemd/install-ubuntu.sh",
-      "managerFilePatterns": [
-        "/^docker/ci\\.Dockerfile$/",
-        "/^deploy/systemd/install-ubuntu\\.sh$/"
-      ],
-      "matchStrings": [
-        "#\\s*renovate:\\s*datasource=(?<datasource>\\S+)\\s+depName=(?<depName>\\S+)\\n(?:ARG\\s+)?MISE_VERSION=\"?(?<currentValue>[^\"\\s]+)\"?"
-      ],
-      "extractVersionTemplate": "^v(?<version>.*)$"
     },
     {
       "customType": "regex",
@@ -129,13 +113,6 @@
       "groupName": "pip-audit-tool"
     },
     {
-      "description": "Group mise toolchain pins",
-      "matchManagers": [
-        "mise"
-      ],
-      "groupName": "mise-tools"
-    },
-    {
       "description": "Group GitHub Actions updates",
       "matchManagers": [
         "github-actions"
@@ -162,11 +139,10 @@
       "platformAutomerge": true
     },
     {
-      "description": "Require manual review for checksum-coupled custom pins (Scalar SRI, llama.cpp manifest SHA-256, mise SHA-256, uv SHA-256)",
+      "description": "Require manual review for checksum-coupled custom pins (Scalar SRI, llama.cpp manifest SHA-256, uv SHA-256)",
       "matchPackageNames": [
         "@scalar/api-reference",
         "ggml-org/llama.cpp",
-        "jdx/mise",
         "astral-sh/uv"
       ],
       "automerge": false

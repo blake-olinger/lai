@@ -25,34 +25,38 @@ This guide covers all three environments:
 
 ---
 
-## 1. Dev Environment (WSL2 Ubuntu)
+## 1. Dev Environment (Docker Compose + WSL2 / Linux CUDA)
 
-Use [`mise`](https://mise.jdx.dev/) (`mise.toml` is the single source of truth for Python 3.13,
-`uv`, and `gitleaks`) together with native Docker inside WSL2 Ubuntu so local checks match CI
-byte-for-byte.
+Use **Docker Compose** (`compose.yaml` + `docker/ci.Dockerfile` + `tasks.toml`) from any host shell
+so local verification matches CI byte-for-byte:
 
 ```bash
-# Bootstrap toolchain, locked Python environment, and container-backed git hooks
-mise trust && mise install
-mise run setup
-mise run hooks   # sets git config core.hooksPath .githooks
+# Enable repository git hooks (pre-commit, pre-push, and worktree post-checkout)
+git config core.hooksPath .githooks
 
-# Build the shared Ubuntu 24.04 validation container (cached across runs)
-bash scripts/run-in-container.sh --build-only
+# Build the shared Ubuntu 24.04 validation container (layer-cached across runs)
+docker compose build
 
-# Run fast pre-commit checks or the full CI + security + coverage + mutation suite
-bash scripts/run-in-container.sh pre-commit
-bash scripts/run-in-container.sh pre-push
+# Run fast pre-commit/pre-push checks or the full PR gate (fast checks + security + diff mutation)
+docker compose run --rm ci pre-commit
+docker compose run --rm ci pre-push
+docker compose run --rm ci ci-pr
 ```
 
-Run LAI locally in WSL2 with GPU passthrough:
+Run LAI's GPU runtime and opt-in hardware checks natively on Linux or WSL2 Ubuntu with `uv`
+(outside the CPU CI container):
 
 ```bash
+uv sync --locked
 cp config/config.example.yaml config/config.yaml
 uv run lai init --config config/config.yaml
 uv run lai keys create --config config/config.yaml --name "dev-admin" --admin
 uv run lai models setup --config config/config.yaml
 uv run lai serve --config config/config.yaml
+
+# Opt-in live hardware tests and end-to-end smoke checks
+uv run poe test-hardware
+uv run poe e2e-smoke
 ```
 
 ---
@@ -291,7 +295,8 @@ sudo systemctl enable --now lai-upgrade.timer
 ### Dependency Automation (Renovate)
 
 [`renovate.json`](../renovate.json) keeps Python dependencies, `.github/tools/pip-audit`,
-`mise.toml`, `docker/ci.Dockerfile`, GitHub Actions, Scalar CDN, `ggml-org/llama.cpp`, and `mise`
+`docker/ci.Dockerfile` (Ubuntu, `uv`, and `gitleaks` digests), GitHub Actions (workflows and
+composite actions), Scalar CDN, `ggml-org/llama.cpp`, and `deploy/systemd/install-ubuntu.sh` `uv`
 fresh with a mandatory **7-day release cooldown** (`minimumReleaseAge: "7 days"`). Checksum-coupled
 custom pins disable automerge so operators review SHA-256 digests explicitly.
 

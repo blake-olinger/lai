@@ -4,9 +4,13 @@ on:
   push:
     branches:
       - main
-  pull_request:
-    branches:
-      - main
+    paths:
+      - "openapi.json"
+      - "scripts/build_pages_docs.py"
+      - "docker/ci.Dockerfile"
+      - "uv.lock"
+      - ".github/workflows/docs.yml"
+      - ".github/actions/build-ci-image/**"
   workflow_dispatch: {}
 
 permissions:
@@ -14,7 +18,7 @@ permissions:
 
 concurrency:
   group: docs-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -25,44 +29,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
       - name: Build shared Linux validation container
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: docker/ci.Dockerfile
-          load: true
-          tags: lai-ci:local
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+        uses: ./.github/actions/build-ci-image
 
       - name: Build static Scalar OpenAPI documentation site inside container
         run: |
-          docker run --rm --init \
-            -v "${{ github.workspace }}:/workspace" \
-            -w /workspace \
-            -e LAI_IN_CONTAINER=1 \
-            -e UV_PROJECT_ENVIRONMENT=/opt/lai-venv \
+          docker compose run --rm -T \
+            -e CI=true \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
-            lai-ci:local \
-            bash -lc '
-              set -euo pipefail
-              git config --global --add safe.directory /workspace
-              uv pip install --python /opt/lai-venv/bin/python --no-deps -e /workspace >/dev/null
-              export UV_NO_SYNC=1
-              mise run docs
-              chown -R "${HOST_UID}:${HOST_GID}" site
-            '
+            ci docs
 
       - name: Configure GitHub Pages
-        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Upload GitHub Pages artifact
-        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site
@@ -70,7 +51,6 @@ jobs:
   deploy:
     name: Deploy GitHub Pages
     needs: build
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

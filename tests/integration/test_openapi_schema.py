@@ -41,16 +41,36 @@ def _get_triggers(workflow: dict[object, object]) -> dict[str, object]:
     return {str(k): v for k, v in cast("dict[object, object]", raw_on).items()}
 
 
+def _assert_step_uses_pinned(steps: list[dict[str, object]], context: str) -> None:
+    for step in steps:
+        if "uses" not in step:
+            continue
+        uses_val = str(step["uses"]).strip()
+        if uses_val.startswith("./"):
+            local_dir = REPO_ROOT / uses_val.removeprefix("./")
+            assert (local_dir / "action.yml").is_file() or (local_dir / "action.yaml").is_file(), (
+                f"{context} references missing local action {uses_val!r}"
+            )
+            continue
+        assert _SHA_USES_RE.fullmatch(uses_val) is not None, (
+            f"{context} uses unpinned action {uses_val!r}"
+        )
+
+
 def _assert_all_uses_sha_pinned(workflow: dict[object, object], name: str) -> None:
     jobs = cast("dict[str, dict[str, object]]", workflow["jobs"])
     for job_name, job_cfg in jobs.items():
         steps = cast("list[dict[str, object]]", job_cfg.get("steps", []))
-        for step in steps:
-            if "uses" in step:
-                uses_val = str(step["uses"]).strip()
-                assert _SHA_USES_RE.fullmatch(uses_val) is not None, (
-                    f"{name}:{job_name} uses unpinned action {uses_val!r}"
-                )
+        _assert_step_uses_pinned(steps, f"{name}:{job_name}")
+
+
+def _assert_composite_action_uses_sha_pinned(action_path: Path) -> None:
+    action = _load_yaml_mapping(action_path)
+    runs = cast("dict[str, object]", action["runs"])
+    assert runs.get("using") == "composite"
+    steps = cast("list[dict[str, object]]", runs.get("steps", []))
+    assert steps, f"{action_path} must define at least one step"
+    _assert_step_uses_pinned(steps, str(action_path.relative_to(REPO_ROOT)))
 
 
 def test_openapi_json_and_markdown_match_app_and_export_check(
@@ -115,22 +135,24 @@ def test_openapi_json_and_markdown_match_app_and_export_check(
 
 
 def test_github_workflows_and_renovate_parse_with_expected_triggers_and_jobs() -> None:
-    """Validate CI, docs, security, release workflows, SHA pinning, and Renovate config."""
+    """Validate CI, docs, release workflows, composite action SHA pinning, and Renovate config."""
     workflows_dir = REPO_ROOT / ".github" / "workflows"
-    expected_workflows = {"ci.yml", "docs.yml", "release.yml", "security.yml"}
+    expected_workflows = {"ci.yml", "docs.yml", "release.yml"}
     assert {p.name for p in workflows_dir.glob("*.yml")} == expected_workflows
+
+    build_action = REPO_ROOT / ".github" / "actions" / "build-ci-image" / "action.yml"
+    assert build_action.is_file()
+    _assert_composite_action_uses_sha_pinned(build_action)
 
     ci = _load_yaml_mapping(workflows_dir / "ci.yml")
     assert ci.get("permissions") == {"contents": "read"}
-    assert {"push", "pull_request", "schedule"}.issubset(_get_triggers(ci))
-    assert "verify" in cast("dict[str, object]", ci["jobs"])
+    ci_triggers = _get_triggers(ci)
+    assert {"pull_request", "schedule", "workflow_dispatch"}.issubset(ci_triggers)
+    assert "push" not in ci_triggers
+    ci_jobs = cast("dict[str, dict[str, object]]", ci["jobs"])
+    assert "verify" in ci_jobs
+    assert ci_jobs["verify"].get("name") == "Verify (Linux container, Python 3.13)"
     _assert_all_uses_sha_pinned(ci, "ci.yml")
-
-    security = _load_yaml_mapping(workflows_dir / "security.yml")
-    assert security.get("permissions") == {"contents": "read"}
-    assert {"push", "pull_request", "schedule"}.issubset(_get_triggers(security))
-    assert "security" in cast("dict[str, object]", security["jobs"])
-    _assert_all_uses_sha_pinned(security, "security.yml")
 
     release = _load_yaml_mapping(workflows_dir / "release.yml")
     rel_triggers = _get_triggers(release)
@@ -146,12 +168,14 @@ def test_github_workflows_and_renovate_parse_with_expected_triggers_and_jobs() -
     docs = _load_yaml_mapping(workflows_dir / "docs.yml")
     assert docs.get("permissions") == {"contents": "read"}
     docs_triggers = _get_triggers(docs)
-    assert {"push", "pull_request", "workflow_dispatch"}.issubset(docs_triggers)
+    assert {"push", "workflow_dispatch"}.issubset(docs_triggers)
+    assert "pull_request" not in docs_triggers
+    docs_push = cast("dict[str, object]", docs_triggers["push"])
+    assert docs_push.get("branches") == ["main"]
+    assert docs_push.get("paths")
     docs_jobs = cast("dict[str, dict[str, object]]", docs["jobs"])
     assert {"build", "deploy"}.issubset(docs_jobs)
-    deploy_job = docs_jobs["deploy"]
-    assert deploy_job.get("if") == "github.event_name != 'pull_request'"
-    deploy_env = cast("dict[str, object]", deploy_job.get("environment"))
+    deploy_env = cast("dict[str, object]", docs_jobs["deploy"].get("environment"))
     assert deploy_env.get("name") == "github-pages"
     _assert_all_uses_sha_pinned(docs, "docs.yml")
 
@@ -160,8 +184,12 @@ def test_github_workflows_and_renovate_parse_with_expected_triggers_and_jobs() -
         "dict[str, object]", json.loads((REPO_ROOT / "renovate.json").read_text("utf-8"))
     )
     assert renovate.get("minimumReleaseAge") == "7 days"
-    for key in ("pep621", "mise", "dockerfile", "github-actions", "customManagers"):
+    assert "mise" not in renovate
+    for key in ("pep621", "dockerfile", "github-actions", "customManagers"):
         assert key in renovate
+    gha_cfg = cast("dict[str, object]", renovate["github-actions"])
+    gha_patterns = cast("list[str]", gha_cfg["managerFilePatterns"])
+    assert any("actions" in pattern for pattern in gha_patterns)
 
 
 def _load_toml_mapping(path: Path) -> dict[str, object]:
@@ -170,7 +198,7 @@ def _load_toml_mapping(path: Path) -> dict[str, object]:
 
 
 def test_supply_chain_cooldown_and_locked_pip_audit_configuration() -> None:
-    """Validate 7-day release cooldowns, Renovate managers, and isolated pip-audit in mise.toml."""
+    """Validate 7-day release cooldowns, Renovate managers, and poe tasks/pip-audit config."""
     audit_project_dir = REPO_ROOT / ".github" / "tools" / "pip-audit"
     for project_dir in (REPO_ROOT, audit_project_dir):
         pyproject = _load_toml_mapping(project_dir / "pyproject.toml")
@@ -182,19 +210,31 @@ def test_supply_chain_cooldown_and_locked_pip_audit_configuration() -> None:
         lock_options = cast("dict[str, object]", lock_data["options"])
         assert lock_options.get("exclude-newer-span") == "P7D"
 
-    security = _load_yaml_mapping(REPO_ROOT / ".github" / "workflows" / "security.yml")
-    sec_jobs = cast("dict[str, dict[str, object]]", security["jobs"])
-    sec_steps = cast("list[dict[str, object]]", sec_jobs["security"].get("steps", []))
-    run_blocks = "\n".join(str(step.get("run", "")) for step in sec_steps)
-    assert "mise run security" in run_blocks
+    assert not (REPO_ROOT / "mise.toml").exists()
+    root_pyproject = _load_toml_mapping(REPO_ROOT / "pyproject.toml")
+    root_tool = cast("dict[str, object]", root_pyproject["tool"])
+    poe_cfg = cast("dict[str, object]", root_tool["poe"])
+    assert poe_cfg.get("include") == "tasks.toml"
+    assert cast("dict[str, object]", poe_cfg["executor"]).get("type") == "simple"
 
-    mise_cfg = _load_toml_mapping(REPO_ROOT / "mise.toml")
-    tasks = cast("dict[str, dict[str, object]]", mise_cfg["tasks"])
-    audit_run = str(tasks["audit"]["run"])
+    tasks_cfg = _load_toml_mapping(REPO_ROOT / "tasks.toml")
+    poe_tasks = cast(
+        "dict[str, dict[str, object]]",
+        cast("dict[str, object]", cast("dict[str, object]", tasks_cfg["tool"])["poe"])["tasks"],
+    )
+    audit_task = poe_tasks["audit"]
+    audit_run = str(audit_task.get("shell", audit_task.get("cmd", "")))
     assert "uv tool run pip-audit" not in audit_run
     assert "--no-hashes" not in audit_run
-    assert "--project .github/tools/pip-audit --locked --isolated" in audit_run
-    assert "python -m pip_audit --disable-pip" in audit_run
+    assert "/opt/pip-audit-venv/bin/python -m pip_audit --disable-pip" in audit_run
+
+    ci = _load_yaml_mapping(REPO_ROOT / ".github" / "workflows" / "ci.yml")
+    ci_jobs = cast("dict[str, dict[str, object]]", ci["jobs"])
+    ci_steps = cast("list[dict[str, object]]", ci_jobs["verify"].get("steps", []))
+    ci_run_blocks = "\n".join(str(step.get("run", "")) for step in ci_steps)
+    assert "ci ci-pr" in ci_run_blocks
+    assert "ci ci-scheduled" in ci_run_blocks
+    assert "mise" not in ci_run_blocks
 
     renovate = cast(
         "dict[str, object]", json.loads((REPO_ROOT / "renovate.json").read_text("utf-8"))
