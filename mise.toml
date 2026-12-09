@@ -67,9 +67,9 @@ wait_for = ["test"]
 run = "uv run python scripts/check_mutation.py --tier critical --min-score ${LAI_MIN_MUTATION_SCORE}"
 
 [tasks.mutate-full]
-description = "Run full-tier mutation tests with pytest-gremlins"
+description = "Run clean-room full-tier mutation tests with pytest-gremlins"
 wait_for = ["test"]
-run = "uv run python scripts/check_mutation.py --tier full --min-score ${LAI_MIN_MUTATION_SCORE}"
+run = "uv run python scripts/check_mutation.py --tier full --no-cache --min-score ${LAI_MIN_MUTATION_SCORE}"
 
 [tasks."secrets:staged"]
 description = "Scan staged git changes for secrets with gitleaks"
