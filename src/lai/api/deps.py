@@ -44,7 +44,7 @@ if TYPE_CHECKING:
         IngestionPipelinePort,
         VectorStorePort,
     )
-    from lai.ports.tools import ToolExecutorPort, ToolRegistryPort
+    from lai.ports.tools import ToolExecutorPort
 
 _logger = get_component_logger("api")
 
@@ -72,7 +72,6 @@ class AppServices:
     spooler: InferenceSpoolerPort
     session_gate: SessionGatePort
     guardrail_pipeline: GuardrailPipelinePort
-    tool_registry: ToolRegistryPort
     tool_executor: ToolExecutorPort
     orchestrator: OrchestratorPort
     gpu_telemetry_fn: Callable[[], GpuTelemetry | None] = query_gpu_telemetry

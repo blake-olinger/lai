@@ -69,8 +69,8 @@ def build_system_prompt(
         )
     if has_tools:
         sections.append(
-            "Read-only file inspection tools are available (search_files, read_file_lines, "
-            "get_file_overview). Use file_id values from the file catalog when calling tools."
+            "Client-provided tools are available for this turn. Only invoke registered tools "
+            "when needed to fulfill the user's request."
         )
     if custom_prompt and custom_prompt.strip():
         sections.append(f"Session instructions:\n{custom_prompt.strip()}")
@@ -176,8 +176,7 @@ def format_retrieval_context(
         sections.append("Retrieved relevant excerpts:\n\n" + "\n\n".join(chunk_blocks))
     else:
         sections.append(
-            "No initial keyword/vector chunks matched directly; use available tools "
-            "(get_file_overview, search_files, read_file_lines) if needed."
+            "No initial keyword/vector chunks matched directly in the indexed project files."
         )
 
     return "\n\n".join(sections)

@@ -1,4 +1,4 @@
-"""Red-team integration proofs for B9(a)+(b)+(c)+(e) (200-msg amnesia & multi-tool batches)."""
+"""Integration tests for recent history windows and multi-tool batch invariants."""
 
 from __future__ import annotations
 
@@ -21,10 +21,9 @@ from lai.domain.inference import (
     InferenceToolCall,
 )
 from lai.domain.observability import LoggingConfig
-from lai.domain.tools import PermissionTier, ToolResult, ToolSpec
+from lai.domain.tools import PermissionTier, ToolSpec
 from lai.inference._wire import serialize_chat_request
 from lai.ports.inference import InferenceProviderPort
-from lai.ports.tools import ToolPluginPort
 from tests.integration._helpers import (
     IntegrationSpec,
     configure_test_oidc,
@@ -38,8 +37,6 @@ from tests.integration._helpers import (
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator
     from pathlib import Path
-
-    from lai.domain.tools import ToolExecutionContext
 
 _ADMIN = tuple(ApiScope)
 
@@ -68,23 +65,6 @@ def assert_gemma4_jinja_tool_invariants(wire_messages: list[dict[str, object]]) 
             idx = cursor
             continue
         idx += 1
-
-
-class _EchoServerTool(ToolPluginPort):
-    @property
-    def spec(self) -> ToolSpec:
-        return ToolSpec(
-            name="srv_ping",
-            description="Server ping",
-            parameters_schema={"type": "object", "properties": {}},
-            permission_tier=PermissionTier.READ,
-        )
-
-    async def execute(
-        self, arguments: dict[str, object], context: ToolExecutionContext
-    ) -> ToolResult:
-        del arguments, context
-        return ToolResult(tool_name="srv_ping", success=True, output='{"pong": true}')
 
 
 class _ScriptedInference(InferenceProviderPort):
@@ -132,8 +112,8 @@ def _settings(tmp_path: Path) -> LaiSettings:
     )
 
 
-async def test_b9_250_message_recent_window_and_tie_break_order(tmp_path: Path) -> None:
-    """B9(a): 250-message session with identical timestamps returns #51-#250 and feeds #250."""
+async def test_250_message_recent_window_and_tie_break_order(tmp_path: Path) -> None:
+    """A 250-message session with identical timestamps returns #51-#250 and feeds #250."""
     inf = _ScriptedInference(["saw latest"])
     async with open_services_harness(
         _settings(tmp_path), IntegrationSpec(inference_provider=inf)
@@ -169,18 +149,18 @@ async def test_b9_250_message_recent_window_and_tie_break_order(tmp_path: Path) 
         assert "msg-001" not in hist
 
 
-async def test_b9_mixed_server_client_and_sibling_client_deferral_and_resume(
+async def test_mixed_error_and_client_batch_and_sibling_client_deferral_resume(
     tmp_path: Path,
 ) -> None:
-    """B9(b)+(c)+(e): [server, client] and [client_1, client_2] persist cleanly and resume."""
-    tc_srv = InferenceToolCall(id="tc_srv", name="srv_ping", arguments_json="{}")
+    """[unregistered, client] and [client_1, client_2] batches persist cleanly and resume."""
+    tc_err = InferenceToolCall(id="tc_err", name="unknown_tool", arguments_json="{}")
     tc_c1 = InferenceToolCall(id="tc_c1", name="cli_one", arguments_json='{"x":1}')
     tc_c2 = InferenceToolCall(id="tc_c2", name="cli_two", arguments_json='{"y":2}')
-    inf = _ScriptedInference([(tc_srv, tc_c1), "resumed ok", (tc_c1, tc_c2), "both ok"])
+    inf = _ScriptedInference([(tc_err, tc_c1), "resumed ok", (tc_c1, tc_c2), "both ok"])
 
     async with open_services_harness(
         _settings(tmp_path),
-        IntegrationSpec(inference_provider=inf, tools=(_EchoServerTool(),)),
+        IntegrationSpec(inference_provider=inf),
     ) as h:
         authority = configure_test_oidc(h.svc, audiences=("spa",), default_scopes=_ADMIN)
         t1 = ToolSpec(
@@ -212,8 +192,8 @@ async def test_b9_mixed_server_client_and_sibling_client_deferral_and_resume(
             MessageRole.ASSISTANT,
             MessageRole.TOOL,
         ]
-        assert [tc.id for tc in msgs_paused[1].tool_calls] == ["tc_srv", "tc_c1"]
-        assert msgs_paused[2].tool_call_id == "tc_srv"
+        assert [tc.id for tc in msgs_paused[1].tool_calls] == ["tc_err", "tc_c1"]
+        assert msgs_paused[2].tool_call_id == "tc_err"
 
         apr_id = r1.json()["pending_approval_id"]
         r_res = await h.client.post(

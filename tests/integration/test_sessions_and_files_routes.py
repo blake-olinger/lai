@@ -31,7 +31,6 @@ from lai.ingestion import DeterministicHashEmbedder, LanceDbVectorStore, LocalIn
 from lai.orchestrator import TurnOrchestrator
 from lai.ports.inference import InferenceProviderPort
 from lai.security import generate_api_key
-from lai.tools import build_default_tool_registry
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Generator
@@ -107,9 +106,6 @@ async def env(tmp_path: Path) -> AsyncIterator[_Env]:
     svc.ingestion_pipeline = LocalIngestionPipeline(
         blob_store=svc.blob_store, file_repo=svc.file_repo, embedder=emb, vector_store=vec
     )
-    svc.tool_registry = build_default_tool_registry(
-        svc.file_repo, svc.blob_store, embedder=emb, vector_store=vec
-    )
     svc.orchestrator = TurnOrchestrator(
         settings=settings,
         session_repo=svc.session_repo,
@@ -119,7 +115,6 @@ async def env(tmp_path: Path) -> AsyncIterator[_Env]:
         spooler=svc.spooler,
         session_gate=svc.session_gate,
         guardrail_pipeline=svc.guardrail_pipeline,
-        tool_registry=svc.tool_registry,
         tool_executor=svc.tool_executor,
         embedder=emb,
         vector_store=vec,

@@ -39,17 +39,30 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Restore pytest-gremlins incremental cache
+        if: github.event_name != 'schedule'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .gremlins_cache
+          key: gremlins-v1-${{ runner.os }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}-${{ github.sha }}
+          restore-keys: |
+            gremlins-v1-${{ runner.os }}-${{ hashFiles('uv.lock', 'pyproject.toml') }}-
+
       - name: Run CI verification suite (critical mutation tier)
         if: github.event_name != 'schedule'
         run: |
           docker run --rm --init \
             -v "${{ github.workspace }}:/workspace" \
             -w /workspace \
+            -e CI=true \
             -e LAI_IN_CONTAINER=1 \
             -e UV_PROJECT_ENVIRONMENT=/opt/lai-venv \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
             lai-ci:local \
             bash -lc '
               set -euo pipefail
+              trap "chown -R \"${HOST_UID}:${HOST_GID}\" .gremlins_cache 2>/dev/null || true" EXIT
               git config --global --add safe.directory /workspace
               uv pip install --python /opt/lai-venv/bin/python --no-deps -e /workspace >/dev/null
               export UV_NO_SYNC=1

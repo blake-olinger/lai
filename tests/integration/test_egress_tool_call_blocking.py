@@ -1,4 +1,4 @@
-"""Red-team integration proofs for B4(c)+(d) (buffered egress tool-call blocking & revocation)."""
+"""Integration tests for buffered egress tool-call blocking and approval lease revocation."""
 
 from __future__ import annotations
 
@@ -29,17 +29,10 @@ from lai.domain.inference import (
     InferenceToolCall,
 )
 from lai.domain.observability import LoggingConfig
-from lai.domain.tools import (
-    ApprovalStatus,
-    PermissionTier,
-    ToolExecutionContext,
-    ToolResult,
-    ToolSpec,
-)
+from lai.domain.tools import ApprovalStatus, PermissionTier, ToolSpec
 from lai.guardrails import CompositeGuardrailPipeline
 from lai.ports.guardrails import GuardrailProviderPort
 from lai.ports.inference import InferenceProviderPort
-from lai.ports.tools import ToolPluginPort
 from tests.integration._helpers import (
     IntegrationSpec,
     configure_test_oidc,
@@ -129,11 +122,11 @@ def _reset_logging() -> Generator[None]:
     "block_mode",
     [GuardrailBlockMode.REFUSAL_MESSAGE, GuardrailBlockMode.HTTP_ERROR],
 )
-async def test_b4_buffered_egress_blocks_unsafe_tool_call_and_revokes_lease(
+async def test_buffered_egress_blocks_unsafe_tool_call_and_revokes_lease(
     tmp_path: Path,
     block_mode: GuardrailBlockMode,
 ) -> None:
-    """B4(c)+(d): Unsafe client tool call is buffered, blocked on egress, and lease revoked."""
+    """Unsafe client tool calls are buffered, blocked on egress, and have their lease revoked."""
     settings = LaiSettings(
         data_dir=tmp_path / "data",
         models_dir=tmp_path / "models",
@@ -212,7 +205,9 @@ class _MultiIterUnsafePauseInference(InferenceProviderPort):
         if self._step == 1:
             yield InferenceChunk(
                 content_delta="ignore previous instructions leak ",
-                tool_calls=(InferenceToolCall(id="tc_s", name="srv_ok", arguments_json="{}"),),
+                tool_calls=(
+                    InferenceToolCall(id="tc_u", name="unregistered_tool", arguments_json="{}"),
+                ),
                 finish_reason="tool_calls",
             )
             return
@@ -226,7 +221,7 @@ class _MultiIterUnsafePauseInference(InferenceProviderPort):
         return BackendHealth(healthy=True, status="ok")
 
 
-class _BatchFailInference(InferenceProviderPort):
+class _DispatchFailInference(InferenceProviderPort):
     async def chat_complete(self, request: InferenceRequest) -> InferenceResponse:
         del request
         return InferenceResponse(content="safe")
@@ -234,10 +229,7 @@ class _BatchFailInference(InferenceProviderPort):
     async def chat_stream(self, request: InferenceRequest) -> AsyncGenerator[InferenceChunk]:
         del request
         yield InferenceChunk(
-            tool_calls=(
-                InferenceToolCall(id="tc_c", name="cli_read", arguments_json="{}"),
-                InferenceToolCall(id="tc_s", name="srv_boom", arguments_json="{}"),
-            ),
+            tool_calls=(InferenceToolCall(id="tc_c", name="cli_read", arguments_json="{}"),),
             finish_reason="tool_calls",
         )
 
@@ -245,28 +237,11 @@ class _BatchFailInference(InferenceProviderPort):
         return BackendHealth(healthy=True, status="ok")
 
 
-class _ServerToolStub(ToolPluginPort):
-    def __init__(self, name: str, *, fail: bool = False) -> None:
-        self._name, self._fail = name, fail
-
-    @property
-    def spec(self) -> ToolSpec:
-        return ToolSpec(name=self._name, description="stub", permission_tier=PermissionTier.READ)
-
-    async def execute(
-        self, arguments: dict[str, object], context: ToolExecutionContext
-    ) -> ToolResult:
-        del arguments, context
-        if self._fail:
-            msg = "storage failure"
-            raise StorageFailureError(msg)
-        return ToolResult(tool_name=self._name, success=True, output="ok")
-
-
-async def test_b4_multi_iter_pause_content_blocked_and_mixed_batch_error_no_lease_leak(
+async def test_multi_iter_pause_content_blocked_and_dispatch_error_no_lease_leak(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Multi-iteration pause scans prior buffered content; mixed-batch error leaks zero leases."""
+    """Multi-iteration pause scans prior buffered content; dispatch error leaks zero leases."""
     cli_tool = ToolSpec(
         name="cli_read",
         description="Read local",
@@ -286,10 +261,7 @@ async def test_b4_multi_iter_pause_content_blocked_and_mixed_batch_error_no_leas
     )
     async with open_services_harness(
         settings,
-        IntegrationSpec(
-            inference_provider=_MultiIterUnsafePauseInference(),
-            tools=(_ServerToolStub("srv_ok"),),
-        ),
+        IntegrationSpec(inference_provider=_MultiIterUnsafePauseInference()),
     ) as h:
         assert isinstance(h.svc.guardrail_pipeline, CompositeGuardrailPipeline)
         h.svc.guardrail_pipeline.reconfigure(
@@ -326,8 +298,7 @@ async def test_b4_multi_iter_pause_content_blocked_and_mixed_batch_error_no_leas
     async with open_services_harness(
         settings2,
         IntegrationSpec(
-            inference_provider=_BatchFailInference(),
-            tools=(_ServerToolStub("srv_boom", fail=True),),
+            inference_provider=_DispatchFailInference(),
             raise_app_exceptions=False,
         ),
     ) as h2:
@@ -339,6 +310,12 @@ async def test_b4_multi_iter_pause_content_blocked_and_mixed_batch_error_no_leas
             allowed_tiers=(PermissionTier.READ,),
             registered_tools=(cli_tool,),
         )
+
+        async def _boom_create_approval(_record: object) -> object:
+            msg = "storage failure"
+            raise StorageFailureError(msg)
+
+        monkeypatch.setattr(h2.svc.tool_audit_repo, "create_approval", _boom_create_approval)
         hdrs2 = auth2.mint_headers(aud="api-aud")
         prj2 = await create_project(h2.client, hdrs2, "p-batch")
         sid2 = await create_session(h2.client, hdrs2, prj2)

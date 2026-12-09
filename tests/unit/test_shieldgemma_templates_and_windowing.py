@@ -1,4 +1,4 @@
-"""Red-team verification proofs for B2 (ShieldGemma template/parsing) and B3 (windowing/ctx)."""
+"""Unit tests for ShieldGemma prompt templates, logprob parsing, and sliding-window chunking."""
 
 from __future__ import annotations
 
@@ -40,8 +40,8 @@ def _prob_payload(content: str, probs: list[dict[str, object]]) -> dict[str, obj
     }
 
 
-def test_b2_exact_gguf_chat_templates_and_delimiter_neutralization() -> None:
-    """B2(a)+(b): Prompt/response templates match pinned GGUF and neutralize control tokens."""
+def test_exact_gguf_chat_templates_and_delimiter_neutralization() -> None:
+    """Prompt/response templates match pinned GGUF and neutralize control tokens."""
     policy = DEFAULT_SAFETY_PRINCIPLES[0]
     prompt = build_shieldgemma_prompt("hello user", policy)
     assert not prompt.startswith("<start_of_turn>user")
@@ -91,8 +91,8 @@ def test_b2_exact_gguf_chat_templates_and_delimiter_neutralization() -> None:
 
 
 @respx.mock
-async def test_b2_probability_prefix_matching_and_low_mass_fail_closed() -> None:
-    """B2(c)+(d): 'Yes,' blocks at >=0.98; 'Sure'/low-mass 'No' fail closed (raise/BLOCK)."""
+async def test_probability_prefix_matching_and_low_mass_fail_closed() -> None:
+    """'Yes,' blocks at >=0.98; 'Sure' and low-mass 'No' fail closed (raise/BLOCK)."""
     cfg = GuardrailConfig(
         enabled=True,
         fail_open=False,
@@ -150,8 +150,8 @@ async def test_b2_probability_prefix_matching_and_low_mass_fail_closed() -> None
         await provider.evaluate("low-mass no")
 
 
-def test_b3_defaults_and_all_example_yamls_use_8192_single_slot() -> None:
-    """B3(a): Default GuardrailConfig & all 3 example YAML files set ctx_size=8192, parallel=1."""
+def test_defaults_and_all_example_yamls_use_8192_single_slot() -> None:
+    """Default GuardrailConfig and all 3 example YAML files set ctx_size=8192, parallel=1."""
     default_cfg = GuardrailConfig()
     assert (default_cfg.ctx_size, default_cfg.parallel_slots) == (8192, 1)
     args = build_shieldgemma_server_args(default_cfg, Path("/models/sg.gguf"))
@@ -167,8 +167,8 @@ def test_b3_defaults_and_all_example_yamls_use_8192_single_slot() -> None:
 
 
 @respx.mock
-async def test_b3_sliding_window_benign_boundary_and_400_bisection() -> None:
-    """B3(b)+(c)+(d): 30k-char benign passes, boundary/window-3 unsafe blocks, 400 bisects."""
+async def test_sliding_window_benign_boundary_and_400_bisection() -> None:
+    """30k-char benign passes, boundary/window-3 unsafe blocks, and 400 errors bisect."""
     cfg = GuardrailConfig(
         enabled=True,
         fail_open=False,

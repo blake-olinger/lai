@@ -41,9 +41,8 @@ class ApprovalStatus(StrEnum):
 
 
 class ToolExecutionTarget(StrEnum):
-    """Execution plane responsible for running a tool plugin."""
+    """Execution plane responsible for running a tool (strictly client-side)."""
 
-    SERVER_ATTACHMENT = "server_attachment"
     CLIENT = "client"
 
 
@@ -56,7 +55,7 @@ class ToolSpec(StrictModel):
     parameters_schema: dict[str, Any] = Field(default_factory=dict)
     requires_approval_by_default: bool = False
     timeout_seconds: float = Field(default=30.0, gt=0.0)
-    execution_target: ToolExecutionTarget = ToolExecutionTarget.SERVER_ATTACHMENT
+    execution_target: ToolExecutionTarget = ToolExecutionTarget.CLIENT
 
 
 class ToolExecutionContext(StrictModel):
@@ -101,7 +100,7 @@ class ToolApprovalRecord(StrictModel):
     decision_note: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
     decided_at: datetime | None = None
-    execution_target: ToolExecutionTarget = ToolExecutionTarget.SERVER_ATTACHMENT
+    execution_target: ToolExecutionTarget = ToolExecutionTarget.CLIENT
     client_app_id: str | None = None
     tool_call_id: str | None = None
     allowed_file_ids: tuple[str, ...] = ()

@@ -18,7 +18,6 @@ from lai.domain.tools import (
     PolicyDecision,
     ToolApprovalRecord,
     ToolAuditRecord,
-    ToolExecutionTarget,
     ToolResult,
 )
 from lai.observability.logging import get_request_id
@@ -73,12 +72,6 @@ async def _load_approved_client_record(
     if record is None:
         msg = f"Tool approval {approval_id!r} not found."
         raise NotFoundError(msg, details={"approval_id": approval_id})
-    if record.execution_target is not ToolExecutionTarget.CLIENT:
-        msg = f"Tool approval {approval_id!r} is not a client tool invocation."
-        raise ValidationFailedError(
-            msg,
-            details={"approval_id": approval_id, "execution_target": record.execution_target.value},
-        )
     if not client_app_id or record.client_app_id != client_app_id:
         msg = (
             f"Client app {client_app_id!r} is not authorized to submit result "

@@ -1,4 +1,4 @@
-"""Shared bounded dual-plane tool-calling loop for Retrieval and Approval Resume."""
+"""Bounded client-tool-calling loop for Retrieval and Approval Resume."""
 
 from __future__ import annotations
 
@@ -8,23 +8,18 @@ from typing import TYPE_CHECKING
 
 from lai.domain.chat import (
     ApprovalRequiredEvent,
-    Citation,
     ClientToolCallEvent,
     MessageRole,
     OrchestratorEvent,
     ProgressEvent,
     TokenUsage,
 )
-from lai.domain.errors import (
-    ClientToolDispatchError,
-    ToolApprovalRequiredError,
-)
+from lai.domain.errors import ClientToolDispatchError
 from lai.domain.inference import InferenceMessage, InferenceRequest, InferenceToolCall
 from lai.observability.logging import get_component_logger
 from lai.orchestrator._helpers import add_token_usage
 from lai.orchestrator._retrieval_search import (
     build_retrieval_citations,
-    guard_server_tool_output,
     invoke_single_tool,
 )
 from lai.orchestrator._stream import (
@@ -55,7 +50,7 @@ _DEFERRED_CLIENT_TOOL_JSON = json.dumps(
 
 @dataclass(slots=True)
 class ToolLoopParams:
-    """Bundled configuration for running a bounded tool-calling inference loop."""
+    """Bundled configuration for running a bounded client-tool-calling inference loop."""
 
     deps: RetrievalDeps
     conversation: list[InferenceMessage]
@@ -69,41 +64,14 @@ class ToolLoopParams:
     enable_thinking: bool
     target_files: Sequence[FileRecord]
     ranked_hits: Sequence[ScoredChunk]
-    scan_tool_outputs: bool = False
 
 
 @dataclass(slots=True)
 class _LoopState:
     all_content: list[str] = field(default_factory=list)
     all_thinking: list[str] = field(default_factory=list)
-    tool_citations: list[Citation] = field(default_factory=list)
     completed_messages: list[InferenceMessage] = field(default_factory=list)
     total_usage: TokenUsage = field(default_factory=TokenUsage)
-
-
-def _build_server_pause(
-    params: ToolLoopParams,
-    state: _LoopState,
-    exc: ToolApprovalRequiredError,
-    tc: InferenceToolCall,
-) -> tuple[ApprovalRequiredEvent, TurnOutcome]:
-    event = ApprovalRequiredEvent(
-        approval_id=exc.approval_id,
-        tool_name=exc.tool_name,
-        arguments_preview=tc.arguments_json[:_ARG_PREVIEW_CHARS],
-        reason=exc.message,
-    )
-    pause_msg = f"Tool '{exc.tool_name}' requires approval (approval_id={exc.approval_id})."
-    outcome = TurnOutcome(
-        content=pause_msg,
-        thinking="".join(state.all_thinking),
-        citations=build_retrieval_citations(
-            pause_msg, params.target_files, params.ranked_hits, state.tool_citations
-        ),
-        usage=state.total_usage,
-        pending_approval_id=exc.approval_id,
-    )
-    return event, outcome
 
 
 def _build_client_pause(  # noqa: PLR0913
@@ -136,9 +104,7 @@ def _build_client_pause(  # noqa: PLR0913
     outcome = TurnOutcome(
         content=acc.content,
         thinking="".join(state.all_thinking),
-        citations=build_retrieval_citations(
-            acc.content, params.target_files, params.ranked_hits, state.tool_citations
-        ),
+        citations=build_retrieval_citations(acc.content, params.target_files, params.ranked_hits),
         usage=state.total_usage,
         pending_approval_id=exc.approval_id,
         pending_client_tool_call=client_ev,
@@ -175,13 +141,6 @@ async def _stream_iteration(
         yield event
 
 
-def _is_client_tool(params: ToolLoopParams, tool_name: str) -> bool:
-    """Return True when tool_name resolves to a client tool rather than a server plugin."""
-    if params.deps.tool_registry is not None and params.deps.tool_registry.get(tool_name):
-        return False
-    return tool_name in params.client_tools_map
-
-
 def _make_deferred_client_msg(tc: InferenceToolCall) -> InferenceMessage:
     return InferenceMessage(
         role=MessageRole.TOOL,
@@ -206,10 +165,10 @@ async def _run_client_tools_phase(
         if dispatched is not None:
             tool_msgs_by_id[tc.id] = _make_deferred_client_msg(tc)
             continue
-        yield ProgressEvent(stage="tool_call", message=f"Running tool {tc.name}.")
+        yield ProgressEvent(stage="tool_call", message=f"Dispatching client tool {tc.name}.")
         call_ctx = params.tool_ctx.model_copy(update={"tool_call_id": tc.id})
         try:
-            raw_output, _ = await invoke_single_tool(
+            error_output = await invoke_single_tool(
                 executor, tc, call_ctx, client_tools=params.client_tools_map
             )
         except ClientToolDispatchError as exc:
@@ -222,7 +181,7 @@ async def _run_client_tools_phase(
             dispatched = (exc, tc)
             continue
         tool_msgs_by_id[tc.id] = InferenceMessage(
-            role=MessageRole.TOOL, content=raw_output, name=tc.name, tool_call_id=tc.id
+            role=MessageRole.TOOL, content=error_output, name=tc.name, tool_call_id=tc.id
         )
     if dispatched is not None:
         yield dispatched
@@ -233,9 +192,7 @@ async def _run_tool_batch(
     state: _LoopState,
     acc: StreamedInferenceAccumulator,
 ) -> AsyncGenerator[OrchestratorEvent | TurnOutcome]:
-    log = get_component_logger("orchestrator")
-    executor = params.deps.tool_executor
-    if executor is None:
+    if params.deps.tool_executor is None:
         return
 
     assistant_turn = InferenceMessage(
@@ -245,40 +202,9 @@ async def _run_tool_batch(
     )
     params.conversation.append(assistant_turn)
     tool_msgs_by_id: dict[str, InferenceMessage] = {}
-    server_calls = [tc for tc in acc.tool_calls if not _is_client_tool(params, tc.name)]
-    client_calls = [tc for tc in acc.tool_calls if _is_client_tool(params, tc.name)]
-
-    # Execute all server tools first so a server failure or approval pause never leaks
-    # an active SQLite client lease for a sibling client tool in the same batch.
-    for tc in server_calls:
-        yield ProgressEvent(stage="tool_call", message=f"Running tool {tc.name}.")
-        call_ctx = params.tool_ctx.model_copy(update={"tool_call_id": tc.id})
-        try:
-            raw_output, raw_citation = await invoke_single_tool(
-                executor, tc, call_ctx, client_tools=params.client_tools_map
-            )
-        except ToolApprovalRequiredError as exc:
-            log.info("turn_approval_required", approval_id=exc.approval_id, tool_name=exc.tool_name)
-            ev, outcome = _build_server_pause(params, state, exc, tc)
-            yield ev
-            yield outcome
-            return
-        tool_output, citation = await guard_server_tool_output(
-            params.deps,
-            params.tool_ctx,
-            tc,
-            raw_output,
-            raw_citation,
-            scan_tool_outputs=params.scan_tool_outputs,
-        )
-        if citation is not None:
-            state.tool_citations.append(citation)
-        tool_msgs_by_id[tc.id] = InferenceMessage(
-            role=MessageRole.TOOL, content=tool_output, name=tc.name, tool_call_id=tc.id
-        )
 
     dispatched_client: tuple[ClientToolDispatchError, InferenceToolCall] | None = None
-    async for item in _run_client_tools_phase(params, client_calls, tool_msgs_by_id):
+    async for item in _run_client_tools_phase(params, acc.tool_calls, tool_msgs_by_id):
         if isinstance(item, tuple):
             dispatched_client = item
         else:
@@ -301,7 +227,7 @@ async def _run_tool_batch(
 
 
 async def run_tool_loop(params: ToolLoopParams) -> AsyncGenerator[OrchestratorEvent | TurnOutcome]:
-    """Run bounded tool iterations, pausing cleanly on server approval or client dispatch."""
+    """Run bounded tool iterations, pausing cleanly on client tool dispatch."""
     state = _LoopState()
     needs_final_stream = False
 
@@ -339,8 +265,6 @@ async def run_tool_loop(params: ToolLoopParams) -> AsyncGenerator[OrchestratorEv
     yield TurnOutcome(
         content=final_text,
         thinking="".join(state.all_thinking),
-        citations=build_retrieval_citations(
-            final_text, params.target_files, params.ranked_hits, state.tool_citations
-        ),
+        citations=build_retrieval_citations(final_text, params.target_files, params.ranked_hits),
         usage=state.total_usage,
     )

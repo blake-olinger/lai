@@ -80,7 +80,7 @@ def test_client_app_security_generation_hashing_and_is_active() -> None:
         name="run_local",
         description="Run local command",
         permission_tier=PermissionTier.EXEC,
-        execution_target=ToolExecutionTarget.SERVER_ATTACHMENT,
+        execution_target=ToolExecutionTarget.CLIENT,
     )
     rec = build_client_app(
         "  Desktop Helper  ",
@@ -246,7 +246,7 @@ async def test_admin_client_apps_router_and_schemas(tmp_path: Path) -> None:
                         "name": "run_ps",
                         "description": "Run local script",
                         "permission_tier": "exec",
-                        "execution_target": "server_attachment",
+                        "execution_target": "client",
                     }
                 ],
                 "allowed_project_ids": ["prj_1"],

@@ -115,6 +115,7 @@ DOCKER_MOUNT_ARGS=(
   -v "lai-mypy-cache:/workspace/.mypy_cache"
   -v "lai-ruff-cache:/workspace/.ruff_cache"
   -v "lai-pytest-cache:/workspace/.pytest_cache"
+  -v "lai-gremlins-cache:/workspace/.gremlins_cache"
   -v "lai-import-linter-cache:/workspace/.import_linter_cache"
 )
 
@@ -157,7 +158,7 @@ if [[ -f "${REPO_ROOT}/.git" ]]; then
   fi
 fi
 
-for var_name in LAI_COV_FAIL_UNDER LAI_MIN_MUTATION_SCORE LAI_MUTANT_TIMEOUT; do
+for var_name in LAI_COV_FAIL_UNDER LAI_MIN_MUTATION_SCORE LAI_MUTANT_TIMEOUT LAI_MUTATION_NO_CACHE LAI_MUTATION_NO_STAMP; do
   if [[ -n "${!var_name:-}" ]]; then
     DOCKER_ENV_ARGS+=(-e "${var_name}=${!var_name}")
   fi

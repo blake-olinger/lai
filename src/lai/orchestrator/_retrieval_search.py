@@ -1,20 +1,17 @@
-"""Hybrid search, message assembly, and tool invocation helpers for Retrieval."""
+"""Hybrid search, message assembly, and client-tool dispatch helpers for Retrieval."""
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from lai.domain.chat import Citation, MessageRole
 from lai.domain.errors import (
     ClientToolDispatchError,
-    GuardrailBlockedError,
     LaiError,
     StorageFailureError,
-    ToolApprovalRequiredError,
 )
-from lai.domain.guardrails import GuardrailDirection, GuardrailVerdict
 from lai.domain.inference import InferenceMessage
 from lai.ingestion.detector import estimate_tokens
 from lai.ingestion.rrf import reciprocal_rank_fusion
@@ -28,7 +25,6 @@ from lai.orchestrator._helpers import (
 from lai.orchestrator.prompts import (
     build_system_prompt,
     format_retrieval_context,
-    wrap_untrusted_data,
 )
 
 if TYPE_CHECKING:
@@ -38,12 +34,11 @@ if TYPE_CHECKING:
     from lai.domain.files import FileRecord, ScoredChunk
     from lai.domain.inference import InferenceToolCall, InferenceToolDef, ModelProfile
     from lai.domain.tools import ToolExecutionContext, ToolSpec
-    from lai.ports.guardrails import GuardrailPipelinePort
     from lai.ports.inference import InferenceProviderPort
     from lai.ports.repositories import FileRepositoryPort
     from lai.ports.scheduler import InferenceSpoolerPort
     from lai.ports.storage import EmbedderPort, VectorStorePort
-    from lai.ports.tools import ToolExecutorPort, ToolRegistryPort
+    from lai.ports.tools import ToolExecutorPort
 
 _SEARCH_FETCH_LIMIT = 20
 _FUSED_CONTEXT_LIMIT = 12
@@ -56,11 +51,9 @@ class RetrievalDeps:
     file_repo: FileRepositoryPort
     inference_provider: InferenceProviderPort
     spooler: InferenceSpoolerPort
-    tool_registry: ToolRegistryPort | None = None
     tool_executor: ToolExecutorPort | None = None
     embedder: EmbedderPort | None = None
     vector_store: VectorStorePort | None = None
-    guardrail_pipeline: GuardrailPipelinePort | None = None
 
 
 @dataclass(slots=True)
@@ -125,41 +118,6 @@ async def run_hybrid_search(
     return sorted(fts_hits, key=lambda item: item.score, reverse=True)[:_FUSED_CONTEXT_LIMIT]
 
 
-def extract_read_citation(tool_name: str, output_json: str) -> Citation | None:
-    """Extract a provenance Citation from a successful read_file_lines JSON output."""
-    if tool_name != "read_file_lines":
-        return None
-    try:
-        parsed: object = json.loads(output_json)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    payload = cast("dict[str, object]", parsed)
-    file_id = payload.get("file_id")
-    filename = payload.get("filename")
-    start_line = payload.get("start_line")
-    end_line = payload.get("end_line")
-    if (
-        isinstance(file_id, str)
-        and file_id
-        and isinstance(filename, str)
-        and filename
-        and isinstance(start_line, int)
-        and start_line >= 1
-    ):
-        resolved_end = (
-            end_line if isinstance(end_line, int) and end_line >= start_line else start_line
-        )
-        return Citation(
-            file_id=file_id,
-            filename=filename,
-            start_line=start_line,
-            end_line=resolved_end,
-        )
-    return None
-
-
 def build_initial_retrieval_messages(params: RetrievalPromptParams) -> list[InferenceMessage]:
     """Assemble system prompt, budgeted history, and retrieved context user turn."""
     filenames_by_id = {record.id: record.filename for record in params.target_files}
@@ -194,49 +152,42 @@ async def invoke_single_tool(
     context: ToolExecutionContext,
     *,
     client_tools: Mapping[str, ToolSpec] | None = None,
-) -> tuple[str, Citation | None]:
-    """Parse arguments and execute one guarded tool call, formatting recoverable errors."""
+) -> str:
+    """Parse arguments and dispatch one client tool call, returning recoverable error JSON."""
     try:
         arguments = parse_tool_arguments(tool_call.arguments_json)
-        result = await executor.invoke(
+        await executor.invoke(
             tool_call.name,
             arguments,
             context,
             client_tools=client_tools,
         )
-    except (ToolApprovalRequiredError, ClientToolDispatchError, StorageFailureError):
+    except (ClientToolDispatchError, StorageFailureError):
         raise
     except LaiError as exc:
         if exc.status_code >= 500:  # noqa: PLR2004
             raise
         get_component_logger("orchestrator").warning(
-            "retrieval_tool_error",
+            "client_tool_dispatch_error",
             tool_name=tool_call.name,
             error=str(exc),
         )
-        return json.dumps({"success": False, "error": str(exc)}), None
+        return json.dumps({"success": False, "error": str(exc)})
     except (ValueError, TypeError) as exc:
         get_component_logger("orchestrator").warning(
-            "retrieval_tool_error",
+            "client_tool_dispatch_error",
             tool_name=tool_call.name,
             error=str(exc),
         )
-        return json.dumps({"success": False, "error": str(exc)}), None
-
-    citation = extract_read_citation(tool_call.name, result.output) if result.success else None
-    payload = (
-        result.output if result.success else json.dumps({"success": False, "error": result.error})
-    )
-    return payload, citation
+        return json.dumps({"success": False, "error": str(exc)})
 
 
 def build_retrieval_citations(
     final_text: str,
     target_files: Sequence[FileRecord],
     ranked_hits: Sequence[ScoredChunk],
-    tool_citations: Sequence[Citation],
 ) -> tuple[Citation, ...]:
-    """Resolve explicit citations from answer text or fallback to tool/chunk provenance."""
+    """Resolve explicit citations from answer text or fallback to retrieved chunk provenance."""
     filenames_by_id = {record.id: record.filename for record in target_files}
     hit_fallbacks = [
         Citation(
@@ -252,51 +203,5 @@ def build_retrieval_citations(
         final_text,
         target_files,
         retrieved_chunks=ranked_hits,
-        fallback_citations=(*tool_citations, *hit_fallbacks),
+        fallback_citations=hit_fallbacks,
     )
-
-
-async def guard_server_tool_output(  # noqa: PLR0913
-    deps: RetrievalDeps,
-    tool_ctx: ToolExecutionContext,
-    tc: InferenceToolCall,
-    tool_output: str,
-    citation: Citation | None,
-    *,
-    scan_tool_outputs: bool,
-) -> tuple[str, Citation | None]:
-    """Scan server tool output with TOOL_OUTPUT guardrails and apply untrusted spotlighting."""
-    pipeline = deps.guardrail_pipeline
-    if scan_tool_outputs and pipeline is not None and tool_output.strip():
-        violated_policy: str | None = None
-        blocked = False
-        try:
-            decision = await pipeline.check_prompt(
-                tool_output,
-                direction=GuardrailDirection.TOOL_OUTPUT,
-                request_id=tool_ctx.request_id,
-                session_id=tool_ctx.session_id,
-                project_id=tool_ctx.project_id,
-                principal_id=tool_ctx.principal_id,
-            )
-            if decision.verdict is GuardrailVerdict.BLOCK:
-                blocked = True
-                violated_policy = decision.violated_policy
-        except GuardrailBlockedError as exc:
-            blocked = True
-            violated_policy = exc.violated_policy
-        if blocked:
-            get_component_logger("orchestrator").warning(
-                "server_tool_output_guardrail_blocked",
-                tool_name=tc.name,
-                violated_policy=violated_policy,
-            )
-            safe_error = json.dumps(
-                {
-                    "success": False,
-                    "error": "tool_output_blocked_by_guardrail",
-                    "violated_policy": violated_policy,
-                }
-            )
-            return safe_error, None
-    return wrap_untrusted_data(tool_output, source=f"tool:{tc.name}"), citation

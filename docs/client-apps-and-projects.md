@@ -248,8 +248,8 @@ When a registered client app sends a turn with client tools:
 
 1. **Tool resolution:** LAI merges any static `registered_tools` on the app record with per-turn
    `client_tools` in the request, rejecting unknown/inactive apps (`401`/`403`), out-of-scope
-   projects (`403`), tiers exceeding `allowed_tiers` (`403`), or names shadowing built-in server
-   tools (`422`).
+   projects (`403`), tiers exceeding `allowed_tiers` (`403`), or duplicate tool names (`422`).
+   Tools execute strictly on the registered client application — never inside the LAI server.
 2. **Dispatch & approval:**
    - `read` tools (without `requires_approval_by_default`): LAI issues a single-use 5-minute
      execution lease (`requires_approval: false`) and returns `pending_client_tool_call` (or a

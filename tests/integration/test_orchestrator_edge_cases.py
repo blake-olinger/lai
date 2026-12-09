@@ -34,7 +34,7 @@ from lai.domain.inference import (
 )
 from lai.domain.projects import Project
 from lai.domain.scheduler import JobPriority
-from lai.domain.tools import PermissionTier, ToolExecutionContext, ToolResult, ToolSpec
+from lai.domain.tools import PermissionTier, ToolSpec
 from lai.guardrails import AllowAllGuardrailProvider, CompositeGuardrailPipeline
 from lai.ingestion import (
     DeterministicHashEmbedder,
@@ -46,9 +46,8 @@ from lai.observability import PromptAuditLogger
 from lai.orchestrator import TurnOrchestrator
 from lai.orchestrator._retrieval import MAX_TOOL_ITERATIONS
 from lai.ports.inference import InferenceProviderPort
-from lai.ports.tools import ToolPluginPort
 from lai.scheduler import InferenceSpooler, SessionGate
-from lai.tools import GuardedToolExecutor, build_default_tool_registry
+from lai.tools import GuardedToolExecutor
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
@@ -58,26 +57,6 @@ if TYPE_CHECKING:
 
 EXPECTED_LOOP_LEASES = MAX_TOOL_ITERATIONS + 1
 LARGE_FINDING_REPEATS = 5500
-
-
-class _ApprovalPlugin(ToolPluginPort):
-    def __init__(self) -> None:
-        self.executed: list[tuple[dict[str, Any], str]] = []
-        self._spec = ToolSpec(
-            name="deploy_patch",
-            description="Requires human approval",
-            permission_tier=PermissionTier.READ,
-            parameters_schema={"type": "object", "properties": {"target": {"type": "string"}}},
-            requires_approval_by_default=True,
-        )
-
-    @property
-    def spec(self) -> ToolSpec:
-        return self._spec
-
-    async def execute(self, arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
-        self.executed.append((dict(arguments), context.project_id))
-        return ToolResult(tool_name=self._spec.name, success=True, output="ok")
 
 
 class _AsyncInference(InferenceProviderPort):
@@ -144,9 +123,14 @@ async def test_retrieval_rrf_approval_and_bounded_tool_loop(tmp_path: Path) -> N
         )
         settings = LaiSettings(data_dir=tmp_path, direct_file_budget_tokens=256)
         assert rec.token_count > settings.direct_file_budget_tokens
-        reg = build_default_tool_registry(file_repo, blobs)
-        reg.register(_ApprovalPlugin())
-        exe = GuardedToolExecutor(reg, SqliteToolAuditRepository(db))
+        deploy_spec = ToolSpec(
+            name="deploy_patch",
+            description="Requires human approval",
+            permission_tier=PermissionTier.READ,
+            parameters_schema={"type": "object", "properties": {"target": {"type": "string"}}},
+            requires_approval_by_default=True,
+        )
+        exe = GuardedToolExecutor(SqliteToolAuditRepository(db))
         pipeline = CompositeGuardrailPipeline(
             GuardrailConfig(enabled=True),
             providers=[AllowAllGuardrailProvider()],
@@ -154,8 +138,9 @@ async def test_retrieval_rrf_approval_and_bounded_tool_loop(tmp_path: Path) -> N
         )
         principal = AuthPrincipal(
             principal_id="usr_1",
-            auth_method=AuthMethod.API_KEY,
+            auth_method=AuthMethod.OIDC,
             scopes=(ApiScope.CHAT_WRITE, ApiScope.FILES_READ, ApiScope.TOOLS_SAFE),
+            oauth_client_id="cid_1",
         )
 
         orch_appr = TurnOrchestrator(
@@ -179,7 +164,6 @@ async def test_retrieval_rrf_approval_and_bounded_tool_loop(tmp_path: Path) -> N
             InferenceSpooler(),
             SessionGate(),
             pipeline,
-            tool_registry=reg,
             tool_executor=exe,
             embedder=embedder,
             vector_store=vec_store,
@@ -187,7 +171,14 @@ async def test_retrieval_rrf_approval_and_bounded_tool_loop(tmp_path: Path) -> N
         appr_events = [
             ev
             async for ev in orch_appr.run_turn_stream(
-                TurnInput(session_id="ses_1", project_id="prj_1", user_message="Explain svc.py"),
+                TurnInput(
+                    session_id="ses_1",
+                    project_id="prj_1",
+                    user_message="Explain svc.py",
+                    client_tools=(deploy_spec,),
+                    client_app_id="app_1",
+                    client_allowed_tiers=(PermissionTier.READ,),
+                ),
                 principal,
             )
         ]
@@ -195,10 +186,11 @@ async def test_retrieval_rrf_approval_and_bounded_tool_loop(tmp_path: Path) -> N
         done_ev = next(ev for ev in appr_events if isinstance(ev, TurnCompletedEvent))
         assert appr_ev.tool_name == "deploy_patch"
         assert done_ev.output.pending_approval_id == appr_ev.approval_id
+        assert done_ev.output.pending_client_tool_call is not None
 
         spooler_loop = InferenceSpooler()
         args_json = json.dumps({"file_id": rec.id, "start_line": 1})
-        tc_loop = InferenceToolCall(id="tc_l", name="read_file_lines", arguments_json=args_json)
+        tc_loop = InferenceToolCall(id="tc_l", name="unknown_tool", arguments_json=args_json)
         loop_out = await TurnOrchestrator(
             settings,
             session_repo,
@@ -215,10 +207,16 @@ async def test_retrieval_rrf_approval_and_bounded_tool_loop(tmp_path: Path) -> N
             spooler_loop,
             SessionGate(),
             pipeline,
-            tool_registry=reg,
             tool_executor=exe,
         ).run_turn(
-            TurnInput(session_id="ses_1", project_id="prj_1", user_message="Inspect svc.py"),
+            TurnInput(
+                session_id="ses_1",
+                project_id="prj_1",
+                user_message="Inspect svc.py",
+                client_tools=(deploy_spec,),
+                client_app_id="app_1",
+                client_allowed_tiers=(PermissionTier.READ,),
+            ),
             principal,
         )
         assert loop_out.message.content == "Loop capped answer."

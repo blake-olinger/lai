@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     )
     from lai.ports.scheduler import InferenceSpoolerPort, SessionGatePort
     from lai.ports.storage import BlobStorePort, EmbedderPort, VectorStorePort
-    from lai.ports.tools import ToolExecutorPort, ToolRegistryPort
+    from lai.ports.tools import ToolExecutorPort
 
 _MAX_CACHED_SESSION_TOOLS = 1024
 
@@ -73,7 +73,6 @@ class TurnOrchestrator(OrchestratorPort):
         spooler: InferenceSpoolerPort,
         session_gate: SessionGatePort,
         guardrail_pipeline: GuardrailPipelinePort,
-        tool_registry: ToolRegistryPort | None = None,
         tool_executor: ToolExecutorPort | None = None,
         embedder: EmbedderPort | None = None,
         vector_store: VectorStorePort | None = None,
@@ -101,11 +100,9 @@ class TurnOrchestrator(OrchestratorPort):
             file_repo=file_repo,
             inference_provider=inference_provider,
             spooler=spooler,
-            tool_registry=tool_registry,
             tool_executor=tool_executor,
             embedder=embedder,
             vector_store=vector_store,
-            guardrail_pipeline=guardrail_pipeline,
         )
         self._resume_deps = ResumeDeps(
             settings=settings,
@@ -336,7 +333,6 @@ class TurnOrchestrator(OrchestratorPort):
                 target_files=prep.target_files,
                 session_system_prompt=prep.session_prompt,
                 existing_messages=prep.existing_messages,
-                scan_tool_outputs=self._settings.guardrails.enabled,
             )
 
         async for item in stream:

@@ -1043,7 +1043,7 @@ Submit a client-executed tool result and resume the paused session turn.
 
 **List Tools**
 
-List registered tool plugins and their permission tiers.
+List static client tools authorized for the calling OIDC client app (never server tools).
 
 **Responses**
 
@@ -2046,7 +2046,7 @@ Persisted approval gate record for a high-risk tool call.
 | `decided_by` | string \| null | no | - |
 | `decision_note` | string \| null | no | - |
 | `execution_result` | [`ToolResult`](#schema-toolresult) \| null | no | - |
-| `execution_target` | [`ToolExecutionTarget`](#schema-toolexecutiontarget) | no | default=`'server_attachment'` |
+| `execution_target` | [`ToolExecutionTarget`](#schema-toolexecutiontarget) | no | default=`'client'` |
 | `expires_at` | string (date-time) \| null | no | - |
 | `id` | string | no | - |
 | `permission_tier` | [`PermissionTier`](#schema-permissiontier) | yes | - |
@@ -2062,9 +2062,9 @@ Persisted approval gate record for a high-risk tool call.
 <a id="schema-toolexecutiontarget"></a>
 ### `ToolExecutionTarget`
 
-Execution plane responsible for running a tool plugin.
+Execution plane responsible for running a tool (strictly client-side).
 
-**Enum values**: `server_attachment`, `client`
+**Enum values**: `client`
 
 <a id="schema-toollistresponse"></a>
 ### `ToolListResponse`
@@ -2098,7 +2098,7 @@ Declarative specification for a registered tool plugin.
 | Field | Type | Required | Details |
 | --- | --- | --- | --- |
 | `description` | string | yes | - |
-| `execution_target` | [`ToolExecutionTarget`](#schema-toolexecutiontarget) | no | default=`'server_attachment'` |
+| `execution_target` | [`ToolExecutionTarget`](#schema-toolexecutiontarget) | no | default=`'client'` |
 | `name` | string | yes | minLength=1 |
 | `parameters_schema` | object | no | - |
 | `permission_tier` | [`PermissionTier`](#schema-permissiontier) | yes | - |

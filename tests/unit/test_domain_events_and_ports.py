@@ -63,9 +63,7 @@ from lai.ports.storage import (
 )
 from lai.ports.tools import (
     ToolExecutorPort,
-    ToolPluginPort,
     ToolPolicyPort,
-    ToolRegistryPort,
 )
 
 if TYPE_CHECKING:
@@ -197,7 +195,7 @@ def test_file_and_scheduler_domain_models() -> None:
         parameters_schema={"type": "object"},
     )
     assert spec.requires_approval_by_default is False
-    assert spec.execution_target is ToolExecutionTarget.SERVER_ATTACHMENT
+    assert spec.execution_target is ToolExecutionTarget.CLIENT
     assert LeaseRequest(session_id="ses_1", project_id="prj_1").priority == JobPriority.INTERACTIVE
     assert SpoolerSnapshot().max_queued_jobs == DEFAULT_MAX_QUEUED_JOBS
     turn_in = TurnInput(
@@ -260,14 +258,8 @@ async def test_ports_are_runtime_checkable_protocols(tmp_path: Path) -> None:
             log_dir=tmp_path / "logs",
         )
 
-        search_plugin = tools.SearchFilesPlugin(
-            file_repo, embedder=fastembed, vector_store=vector_store
-        )
-        read_plugin = tools.ReadFileLinesPlugin(file_repo, blob_store)
-        overview_plugin = tools.GetFileOverviewPlugin(file_repo)
-        registry = tools.InMemoryToolRegistry((search_plugin, read_plugin, overview_plugin))
         policy = tools.DefaultToolPolicy()
-        executor = tools.GuardedToolExecutor(registry, tool_audit_repo, policy)
+        executor = tools.GuardedToolExecutor(tool_audit_repo, policy)
         session_gate = scheduler.SessionGate()
         spooler = scheduler.InferenceSpooler()
 
@@ -285,7 +277,6 @@ async def test_ports_are_runtime_checkable_protocols(tmp_path: Path) -> None:
                 spooler=spooler,
                 session_gate=session_gate,
                 guardrail_pipeline=guardrail_pipeline,
-                tool_registry=registry,
                 tool_executor=executor,
                 embedder=fastembed,
                 vector_store=vector_store,
@@ -310,10 +301,6 @@ async def test_ports_are_runtime_checkable_protocols(tmp_path: Path) -> None:
                 (pipeline, IngestionPipelinePort),
                 (llama_provider, InferenceProviderPort),
                 (llama_supervisor, InferenceSupervisorPort),
-                (search_plugin, ToolPluginPort),
-                (read_plugin, ToolPluginPort),
-                (overview_plugin, ToolPluginPort),
-                (registry, ToolRegistryPort),
                 (policy, ToolPolicyPort),
                 (executor, ToolExecutorPort),
                 (session_gate, SessionGatePort),

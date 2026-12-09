@@ -1,4 +1,4 @@
-"""Red-team CLI proofs for B6(d)+(f)+(g) (concurrent serve, no root log files, refresh-binaries)."""
+"""CLI tests for concurrent serve startup, upgrade log isolation, and binary refresh."""
 
 from __future__ import annotations
 
@@ -32,10 +32,10 @@ def _reset_logging() -> Generator[None]:
     root.handlers.clear()
 
 
-async def test_b6_concurrent_supervisor_startup_in_serve_async(
+async def test_concurrent_supervisor_startup_in_serve_async(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """B6(d): serve_async starts primary llama-server and ShieldGemma concurrently."""
+    """serve_async starts primary llama-server and ShieldGemma concurrently."""
     barrier = asyncio.Barrier(2)
     stopped: list[str] = []
 
@@ -78,10 +78,10 @@ async def test_b6_concurrent_supervisor_startup_in_serve_async(
     assert set(stopped) == {"gpu", "shieldgemma"}
 
 
-async def test_b6_upgrade_no_root_log_files_and_post_install_with_binaries(
+async def test_upgrade_no_root_log_files_and_post_install_with_binaries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """B6(f)+(g): upgrade observability disables file logs; --with-binaries runs new slot CLI."""
+    """Upgrade observability disables file logs; --with-binaries runs the new slot CLI."""
     log_dir = tmp_path / "logs"
     settings = LaiSettings(
         data_dir=tmp_path / "data",
@@ -123,10 +123,10 @@ async def test_b6_upgrade_no_root_log_files_and_post_install_with_binaries(
     assert env_cmd_set[-2:] == ["--config", str(cfg_path)]
 
 
-def test_b6_models_refresh_binaries_cli_command(
+def test_models_refresh_binaries_cli_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """B6(g): `lai models refresh-binaries` CLI command executes download_llama_binaries."""
+    """`lai models refresh-binaries` CLI command executes download_llama_binaries."""
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text("bin_dir: bin\n", encoding="utf-8")
 
@@ -143,10 +143,10 @@ def test_b6_models_refresh_binaries_cli_command(
     assert "llama_server:" in res.output
 
 
-def test_b6_cli_init_honors_existing_fhs_config_paths(
+def test_cli_init_honors_existing_fhs_config_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """B6: `lai init --config /etc/lai/config.yaml` uses YAML paths instead of relative ./data."""
+    """`lai init --config /etc/lai/config.yaml` uses YAML paths instead of relative ./data."""
     cwd_dir = tmp_path / "cwd"
     cwd_dir.mkdir()
     monkeypatch.chdir(cwd_dir)

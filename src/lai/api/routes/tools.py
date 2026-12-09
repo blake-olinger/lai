@@ -9,7 +9,10 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from lai.api._analytics import track_turn_output, track_turn_stream
-from lai.api._client_auth import require_authenticated_client_app
+from lai.api._client_auth import (
+    require_authenticated_client_app,
+    resolve_authenticated_client_app,
+)
 from lai.api._streaming import (
     build_guardrail_headers,
     format_orchestrator_sse,
@@ -81,11 +84,12 @@ async def _append_terminal_tool_response_if_pending(
 
 @router.get("/v1/tools", response_model=ToolListResponse)
 async def list_tools(
-    _principal: Annotated[AuthPrincipal, Depends(require_scope_dep(ApiScope.TOOLS_SAFE))],
+    principal: Annotated[AuthPrincipal, Depends(require_scope_dep(ApiScope.TOOLS_SAFE))],
     services: Annotated[AppServices, Depends(get_services)],
 ) -> ToolListResponse:
-    """List registered tool plugins and their permission tiers."""
-    specs = services.tool_registry.list_specs()
+    """List static client tools authorized for the calling OIDC client app (never server tools)."""
+    app = await resolve_authenticated_client_app(services, principal)
+    specs = list(app.registered_tools) if app is not None else []
     return ToolListResponse(items=specs, count=len(specs))
 
 
@@ -111,7 +115,7 @@ async def resolve_tool_approval(
 ) -> ToolApprovalRecord:
     """Approve or deny a pending tool execution request (requires TOOLS_APPROVE)."""
     await require_accessible_approval(services, approval_id, principal)
-    resolved = await services.tool_executor.approve_and_execute(
+    resolved = await services.tool_executor.resolve_approval(
         approval_id=approval_id,
         decided_by=principal.principal_id,
         approved=body.approved,

@@ -1,8 +1,8 @@
-"""Tool plugin, registry, policy, and guarded executor protocols."""
+"""Client-tool policy and guarded dispatcher protocols."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -17,43 +17,8 @@ if TYPE_CHECKING:
 
 
 @runtime_checkable
-class ToolPluginPort(Protocol):
-    """Individual tool implementation exposed to the model."""
-
-    @property
-    def spec(self) -> ToolSpec:
-        """Return the declarative specification for this tool."""
-        ...
-
-    async def execute(
-        self,
-        arguments: dict[str, Any],
-        context: ToolExecutionContext,
-    ) -> ToolResult:
-        """Execute the tool with validated arguments and project context."""
-        ...
-
-
-@runtime_checkable
-class ToolRegistryPort(Protocol):
-    """Catalog of registered tool plugins."""
-
-    def register(self, plugin: ToolPluginPort) -> None:
-        """Register or replace a tool plugin by name."""
-        ...
-
-    def get(self, name: str) -> ToolPluginPort | None:
-        """Look up a registered tool plugin by name."""
-        ...
-
-    def list_specs(self) -> list[ToolSpec]:
-        """Return specifications for all registered tools."""
-        ...
-
-
-@runtime_checkable
 class ToolPolicyPort(Protocol):
-    """Security policy evaluator governing tool execution."""
+    """Security policy evaluator governing client-side tool dispatch."""
 
     def evaluate(
         self,
@@ -61,13 +26,13 @@ class ToolPolicyPort(Protocol):
         arguments: dict[str, Any],
         context: ToolExecutionContext,
     ) -> PolicyDecision:
-        """Determine whether a tool invocation is allowed, denied, or needs approval."""
+        """Determine whether a client tool invocation is allowed, denied, or needs approval."""
         ...
 
 
 @runtime_checkable
 class ToolExecutorPort(Protocol):
-    """Policy-enforcing and audited tool runner."""
+    """Policy-enforcing, lease-issuing, and audited client-tool dispatcher."""
 
     async def invoke(
         self,
@@ -76,18 +41,18 @@ class ToolExecutorPort(Protocol):
         context: ToolExecutionContext,
         *,
         client_tools: Mapping[str, ToolSpec] | None = None,
-    ) -> ToolResult:
-        """Evaluate policy, audit, and execute or raise ToolApprovalRequiredError."""
+    ) -> NoReturn:
+        """Evaluate policy, audit, and dispatch to the client app via ClientToolDispatchError."""
         ...
 
-    async def approve_and_execute(
+    async def resolve_approval(
         self,
         approval_id: str,
         decided_by: str,
         approved: bool,
         note: str | None = None,
     ) -> ToolApprovalRecord:
-        """Resolve a pending approval request and execute if approved."""
+        """Atomically transition a PENDING client approval to APPROVED (with lease) or DENIED."""
         ...
 
     async def submit_client_result(
@@ -108,5 +73,5 @@ class ToolExecutorPort(Protocol):
         *,
         reason: str,
     ) -> bool:
-        """Atomically revoke a PENDING or APPROVED tool approval/lease to DENIED."""
+        """Atomically revoke a PENDING or APPROVED client tool approval/lease to DENIED."""
         ...

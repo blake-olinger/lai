@@ -112,7 +112,6 @@ def _rebuild_orch(svc: AppServices) -> TurnOrchestrator:
         spooler=svc.spooler,
         session_gate=svc.session_gate,
         guardrail_pipeline=svc.guardrail_pipeline,
-        tool_registry=svc.tool_registry,
         tool_executor=svc.tool_executor,
         client_app_repo=svc.client_app_repo,
     )
@@ -159,7 +158,6 @@ async def sec_env(tmp_path: Path) -> AsyncIterator[_SecEnv]:
     ) as pipeline:
         inf = _ReadLeaseInference()
         executor = GuardedToolExecutor(
-            svc.tool_registry,
             svc.tool_audit_repo,
             guardrail_pipeline=pipeline,
             lease_ttl_seconds=120.0,
@@ -307,9 +305,7 @@ async def test_read_lease_sse_spoofing_guardrail_413_and_openai_tool_chunks(
 async def test_expired_lease_returns_422_and_revoked_app_returns_403(sec_env: _SecEnv) -> None:
     """Verify expired TTL -> 422 EXPIRED, project mismatch -> 403, and revoked app -> 403."""
     c, sid, svc, hdrs = sec_env.client, sec_env.session_id, sec_env.svc, sec_env.app_hdrs
-    svc.tool_executor = GuardedToolExecutor(
-        svc.tool_registry, svc.tool_audit_repo, lease_ttl_seconds=0.0
-    )
+    svc.tool_executor = GuardedToolExecutor(svc.tool_audit_repo, lease_ttl_seconds=0.0)
     svc.orchestrator = _rebuild_orch(svc)
     aid = (
         await c.post(f"/v1/sessions/{sid}/messages", headers=hdrs, json={"content": "read 3"})

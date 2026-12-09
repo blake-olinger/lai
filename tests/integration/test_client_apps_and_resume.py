@@ -143,7 +143,6 @@ async def env(tmp_path: Path) -> AsyncIterator[_Env]:
         spooler=svc.spooler,
         session_gate=svc.session_gate,
         guardrail_pipeline=svc.guardrail_pipeline,
-        tool_registry=svc.tool_registry,
         tool_executor=svc.tool_executor,
         client_app_repo=svc.client_app_repo,
     )
@@ -183,8 +182,8 @@ async def env(tmp_path: Path) -> AsyncIterator[_Env]:
         await close_app_services(svc)
 
 
-async def test_client_apps_crud_stripping_tier_shadow_and_project_scope(env: _Env) -> None:
-    """Verify /v1/client-apps CRUD, fail-closed OIDC client binding, tier/shadow 403/422."""
+async def test_client_apps_crud_stripping_tier_duplicate_and_project_scope(env: _Env) -> None:
+    """Verify /v1/client-apps CRUD, fail-closed OIDC client binding, tier/duplicate 403/422."""
     c, adm, usr, pid = env.client, env.admin_hdrs, env.user_hdrs, env.project_id
     run_tool = {
         "name": "run_local",
@@ -242,12 +241,13 @@ async def test_client_apps_crud_stripping_tier_shadow_and_project_scope(env: _En
     assert (r_plain.status_code, r_plain.json()["message"]["content"]) == (S.OK, "no-client-tools")
     assert all(t.name != "run_local" for t in env.inf.requests[-1].tools)
 
-    shadow_t = {"name": "search_files", "description": "x", "permission_tier": "read"}
     assert (
         await c.post(s_url, headers=usr, json={"content": "hi", "client_tools": [run_tool]})
     ).status_code == S.FORBIDDEN
     assert (
-        await c.post(s_url, headers=usr, json={"content": "hi", "client_tools": [shadow_t]})
+        await c.post(
+            s_url, headers=usr, json={"content": "hi", "client_tools": [read_tool, read_tool]}
+        )
     ).status_code == S.UNPROCESSABLE_CONTENT
     r_prj = await c.post(
         "/v1/chat/completions",

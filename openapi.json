@@ -3449,7 +3449,7 @@
           },
           "execution_target": {
             "$ref": "#/components/schemas/ToolExecutionTarget",
-            "default": "server_attachment"
+            "default": "client"
           },
           "expires_at": {
             "anyOf": [
@@ -3531,9 +3531,8 @@
         "type": "object"
       },
       "ToolExecutionTarget": {
-        "description": "Execution plane responsible for running a tool plugin.",
+        "description": "Execution plane responsible for running a tool (strictly client-side).",
         "enum": [
-          "server_attachment",
           "client"
         ],
         "title": "ToolExecutionTarget",
@@ -3621,7 +3620,7 @@
           },
           "execution_target": {
             "$ref": "#/components/schemas/ToolExecutionTarget",
-            "default": "server_attachment"
+            "default": "client"
           },
           "name": {
             "minLength": 1,
@@ -6664,7 +6663,7 @@
     },
     "/v1/tools": {
       "get": {
-        "description": "List registered tool plugins and their permission tiers.",
+        "description": "List static client tools authorized for the calling OIDC client app (never server tools).",
         "operationId": "list_tools_v1_tools_get",
         "responses": {
           "200": {
