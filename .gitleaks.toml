@@ -1,0 +1,43 @@
+title = "LAI gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "local-user-home-path"
+description = "Hardcoded local user home directory path"
+regex = '''(?:^|[\s"'=:(])((?:(?i:[A-Z]:[/\\]Users[/\\])|/(?:Users|home)/)([A-Za-z0-9._-]+)(?:[/\\]|$|[\s"'),:]))'''
+secretGroup = 2
+keywords = ["users", "home"]
+
+[[rules.allowlists]]
+description = "Ignore gitleaks config itself"
+paths = ['''^\.gitleaks\.toml$''']
+
+[[rules.allowlists]]
+description = "Ignore generic placeholder and system usernames"
+regexTarget = "secret"
+regexes = [
+    '''(?i)^(?:user|username|your-?user(?:name)?|example|alice|bob|public|default|all|root|ubuntu|runner|vscode|lai|nobody|admin)$''',
+]
+
+[[rules]]
+id = "private-ipv4-address"
+description = "Hardcoded RFC 1918 private IPv4 address"
+regex = '''(?:^|[^0-9.])((?:10\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))(?:[^0-9.]|$)'''
+secretGroup = 1
+keywords = ["10.", "172.", "192.168."]
+
+[[rules.allowlists]]
+description = "Ignore test fixtures and gitleaks config"
+paths = [
+    '''^tests/''',
+    '''^\.gitleaks\.toml$''',
+]
+
+[[rules.allowlists]]
+description = "Ignore documented example Azure VNet CIDR"
+regexTarget = "line"
+regexes = [
+    '''10\.0\.1\.0/24''',
+]
