@@ -94,15 +94,10 @@ async def _resolve_resume_client_tools(
     if app.allowed_project_ids and approval.project_id not in app.allowed_project_ids:
         return (), ()
 
-    server_names: set[str] = (
-        {spec.name for spec in deps.retrieval.tool_registry.list_specs()}
-        if deps.retrieval.tool_registry is not None
-        else set()
-    )
     merged: dict[str, ToolSpec] = {}
     candidates = (*app.registered_tools, *(cached_for_app[1] if cached_for_app is not None else ()))
     for spec in candidates:
-        if spec.name in server_names or spec.permission_tier not in app.allowed_tiers:
+        if spec.permission_tier not in app.allowed_tiers:
             continue
         merged[spec.name] = spec.model_copy(update={"execution_target": ToolExecutionTarget.CLIENT})
     return tuple(merged.values()), app.allowed_tiers
@@ -201,7 +196,6 @@ async def run_client_tool_resume_stream(
             )
             profile = resolve_model_profile(deps.settings, session, deps.default_profile)
             tool_defs = build_inference_tool_defs(
-                deps.retrieval.tool_registry,
                 enable_tools=deps.retrieval.tool_executor is not None,
                 client_tools=client_tools,
                 client_app_id=approval.client_app_id,
@@ -314,7 +308,6 @@ async def run_client_tool_resume_stream(
                     enable_thinking=True,
                     target_files=target_files,
                     ranked_hits=(),
-                    scan_tool_outputs=deps.settings.guardrails.enabled,
                 )
             )
             async for event in finalize_stream_with_egress(

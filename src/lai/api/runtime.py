@@ -54,7 +54,7 @@ from lai.security import (
     OidcProviderConfig,
     TokenBucketRateLimiter,
 )
-from lai.tools import GuardedToolExecutor, build_default_tool_registry
+from lai.tools import GuardedToolExecutor
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -251,14 +251,7 @@ async def build_app_services(
         audit_logger=audit_logger,
         analytics_repo=analytics_repo,
     )
-    tool_registry = build_default_tool_registry(
-        file_repo,
-        blob_store,
-        embedder=embedder,
-        vector_store=vector_store,
-    )
     tool_executor = GuardedToolExecutor(
-        tool_registry,
         tool_audit_repo,
         guardrail_pipeline=guardrail_pipeline,
     )
@@ -273,7 +266,6 @@ async def build_app_services(
         spooler=spooler,
         session_gate=session_gate,
         guardrail_pipeline=guardrail_pipeline,
-        tool_registry=tool_registry,
         tool_executor=tool_executor,
         embedder=embedder,
         vector_store=vector_store,
@@ -315,7 +307,6 @@ async def build_app_services(
         spooler=spooler,
         session_gate=session_gate,
         guardrail_pipeline=guardrail_pipeline,
-        tool_registry=tool_registry,
         tool_executor=tool_executor,
         orchestrator=resolved_orchestrator,
         analytics_repo=analytics_repo,

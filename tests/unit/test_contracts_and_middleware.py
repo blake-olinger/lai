@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 from typing import TYPE_CHECKING, Literal, cast
@@ -21,28 +20,22 @@ from lai.cli.app import app as cli_app
 from lai.config.settings import LaiSettings, load_settings, load_yaml_mapping
 from lai.domain.auth import ApiScope, AuthMethod, AuthPrincipal, expand_scopes
 from lai.domain.errors import AuthorizationError, ValidationFailedError
-from lai.domain.files import FileChunk, FileKind, FileRecord, FileStatus, ScoredChunk
+from lai.domain.files import FileChunk, ScoredChunk
 from lai.domain.rrf import DEFAULT_RRF_K, DEFAULT_RRF_LIMIT, reciprocal_rank_fusion
-from lai.domain.tools import ToolExecutionContext
 from lai.ingestion.rrf import reciprocal_rank_fusion as ingestion_rrf
 from lai.security import scopes as security_scopes
-from lai.tools.plugins.search_files import SearchFilesPlugin
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Sequence
+    from collections.abc import Generator
     from pathlib import Path
 
     from starlette.types import Message, Receive, Scope, Send
-
-    from lai.ports.repositories import FileRepositoryPort
-    from lai.ports.storage import EmbedderPort, VectorStorePort
 
 _REQ_ID_RE = re.compile(r"^req_[0-9a-f]{32}$")
 _HTTP_OK = 200
 _HTTP_FORBIDDEN = 403
 _MAX_REQ_ID_LEN = 128
 _OVER_LIMIT_INPUTS = 22
-_EXPECTED_TWO_HITS = 2
 _DEFAULT_K1_SCORE = 1.0 / (DEFAULT_RRF_K + 1)
 _DUP_SCORE = 1.0 / (DEFAULT_RRF_K + 1) + 1.0 / (DEFAULT_RRF_K + 2)
 
@@ -289,61 +282,3 @@ def test_domain_and_ingestion_rrf_provenance_tiebreaking_and_defaults() -> None:
     tie_a = _hit("chk_z", "fil_1", start_line=20, source="hybrid")
     tie_b = _hit("chk_a", "fil_1", start_line=10, source="hybrid")
     assert [h.chunk.id for h in reciprocal_rank_fusion([tie_a], [tie_b])] == ["chk_a", "chk_z"]
-
-
-async def test_search_files_plugin_uses_unified_rrf_without_premature_eviction() -> None:
-    """SearchFilesPlugin delegates to domain RRF and keeps valid hits past out-of-scope ones."""
-    f1 = FileRecord(
-        id="fil_1",
-        project_id="prj_1",
-        filename="app.log",
-        size_bytes=10,
-        sha256="a" * 64,
-        blob_path="b/app.log",
-        kind=FileKind.LOG,
-        status=FileStatus.READY,
-    )
-    bad = [_hit(f"chk_b{i}", "fil_2", "prj_2", i) for i in (1, 2)]
-    good = [_hit(f"chk_ok{i}", "fil_1", "prj_1", i, "vector") for i in (1, 2)]
-    exp_vec = ("prj_1", [1.0, 0.0], ("fil_1",), _EXPECTED_TWO_HITS)
-
-    class _DepsStub:
-        async def search_fts(
-            self, pid: str, q: str, *, file_ids: Sequence[str] | None = None, limit: int = 20
-        ) -> list[ScoredChunk]:
-            assert (pid, q, file_ids, limit) == ("prj_1", "err", ("fil_1",), _EXPECTED_TWO_HITS)
-            return bad
-
-        async def get_file(self, file_id: str) -> FileRecord | None:
-            return f1 if file_id == "fil_1" else None
-
-        async def embed_query(self, query: str) -> list[float]:
-            assert query == "err"
-            return [1.0, 0.0]
-
-        async def search_vectors(
-            self,
-            pid: str,
-            qv: Sequence[float],
-            *,
-            file_ids: Sequence[str] | None = None,
-            limit: int = 20,
-        ) -> list[ScoredChunk]:
-            assert (pid, qv, file_ids, limit) == exp_vec
-            return good
-
-    deps = _DepsStub()
-    plugin = SearchFilesPlugin(
-        cast("FileRepositoryPort", deps),
-        embedder=cast("EmbedderPort", deps),
-        vector_store=cast("VectorStorePort", deps),
-    )
-    ctx = ToolExecutionContext(
-        project_id="prj_1", session_id="ses_1", principal_id="usr_1", allowed_file_ids=("fil_1",)
-    )
-    res = await plugin.execute({"query": "err", "limit": _EXPECTED_TWO_HITS}, ctx)
-    data = cast("dict[str, object]", json.loads(res.output))
-    assert (res.success, res.truncated, data["count"]) == (True, False, _EXPECTED_TWO_HITS)
-    results = cast("list[dict[str, object]]", data["results"])
-    assert [r["chunk_id"] for r in results] == ["chk_ok1", "chk_ok2"]
-    assert [r["source"] for r in results] == ["vector", "vector"]

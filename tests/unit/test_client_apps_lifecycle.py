@@ -46,7 +46,7 @@ def test_update_client_app_validation_and_tier_enforcement() -> None:
         name="read_cfg",
         description="Read config",
         permission_tier=PermissionTier.READ,
-        execution_target=ToolExecutionTarget.SERVER_ATTACHMENT,
+        execution_target=ToolExecutionTarget.CLIENT,
     )
     exec_tool = ToolSpec(
         name="run_cmd",

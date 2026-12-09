@@ -1,4 +1,4 @@
-"""Red-team unit proofs for B7(d) (MapReduceAggregator multi-pass compression & clamping)."""
+"""Unit tests for MapReduceAggregator multi-pass compression and deterministic clamping."""
 
 from __future__ import annotations
 
@@ -51,10 +51,10 @@ class _VerboseMapInference(InferenceProviderPort):
         return BackendHealth(healthy=True, status="ok")
 
 
-async def test_b7_map_reduce_multipass_compression_and_deterministic_clamping(
+async def test_map_reduce_multipass_compression_and_deterministic_clamping(
     tmp_path: Path,
 ) -> None:
-    """B7(d): Aggregator runs up to MAX_COMPRESSION_PASSES and clamps Reduce findings to budget."""
+    """Aggregator runs up to MAX_COMPRESSION_PASSES and clamps Reduce findings to budget."""
     blob = LocalBlobStore(tmp_path / "blobs")
 
     async def _lines() -> AsyncGenerator[bytes]:

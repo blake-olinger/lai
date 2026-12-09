@@ -39,9 +39,8 @@ async def run_retrieval_stream(  # noqa: PLR0913
     target_files: Sequence[FileRecord],
     session_system_prompt: str | None = None,
     existing_messages: Sequence[Message] = (),
-    scan_tool_outputs: bool = False,
 ) -> AsyncGenerator[OrchestratorEvent | TurnOutcome]:
-    """Execute Retrieval search, bounded tool loop, and final streamed answer."""
+    """Execute Retrieval search, bounded client-tool loop, and final streamed answer."""
     yield ProgressEvent(stage="retrieval", message="Searching indexed project files.")
     ranked_hits = await run_hybrid_search(
         deps,
@@ -51,7 +50,6 @@ async def run_retrieval_stream(  # noqa: PLR0913
     )
     tools_enabled = turn_input.enable_tools and deps.tool_executor is not None
     tool_defs = build_inference_tool_defs(
-        deps.tool_registry,
         enable_tools=tools_enabled,
         client_tools=turn_input.client_tools,
         client_app_id=turn_input.client_app_id,
@@ -108,7 +106,6 @@ async def run_retrieval_stream(  # noqa: PLR0913
             enable_thinking=turn_input.enable_thinking,
             target_files=target_files,
             ranked_hits=ranked_hits,
-            scan_tool_outputs=scan_tool_outputs,
         )
     ):
         yield item

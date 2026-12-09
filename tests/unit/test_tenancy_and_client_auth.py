@@ -10,6 +10,7 @@ import pytest
 
 from lai.api._client_auth import (
     require_authenticated_client_app,
+    resolve_authenticated_client_app,
     resolve_turn_client_context,
 )
 from lai.api._tenancy import (
@@ -183,17 +184,15 @@ async def test_tenancy_boundaries_and_quota_thresholds() -> None:
 
 async def test_client_auth_empty_whitespace_and_merge_boundaries() -> None:
     """Verify _client_auth blank oauth_client_id, allowed_project_ids, and tool merging."""
-    tool_srv = ToolSpec(
-        name="search_files",
-        description="srv",
-        permission_tier=PermissionTier.READ,
-        execution_target=ToolExecutionTarget.SERVER_ATTACHMENT,
-    )
     tool_cli = ToolSpec(
         name="cli_tool",
         description="cli",
         permission_tier=PermissionTier.READ,
-        execution_target=ToolExecutionTarget.SERVER_ATTACHMENT,
+    )
+    tool_exec = ToolSpec(
+        name="exec_tool",
+        description="exec",
+        permission_tier=PermissionTier.EXEC,
     )
     app = build_client_app(
         "spa",
@@ -211,15 +210,10 @@ async def test_client_auth_empty_whitespace_and_merge_boundaries() -> None:
         async def touch_last_used(self, app_id: str, _ts: datetime) -> None:
             touched.append(app_id)
 
-    svc = cast(
-        "AppServices",
-        SimpleNamespace(
-            client_app_repo=_AppRepo(),
-            tool_registry=SimpleNamespace(list_specs=lambda: [tool_srv]),
-        ),
-    )
+    svc = cast("AppServices", SimpleNamespace(client_app_repo=_AppRepo()))
 
     blank_p = _principal("u1", ApiScope.CHAT_WRITE, oauth_client_id="   ")
+    assert await resolve_authenticated_client_app(svc, blank_p) is None
     empty_ctx = await resolve_turn_client_context(
         svc, principal=blank_p, project_id="prj_1", requested_tools=()
     )
@@ -232,6 +226,7 @@ async def test_client_auth_empty_whitespace_and_merge_boundaries() -> None:
         await require_authenticated_client_app(svc, blank_p)
 
     ok_p = _principal("u1", ApiScope.CHAT_WRITE, oauth_client_id=" cid-1 ")
+    assert await resolve_authenticated_client_app(svc, ok_p) == app
     ctx = await resolve_turn_client_context(
         svc, principal=ok_p, project_id="any_project", requested_tools=()
     )
@@ -244,9 +239,9 @@ async def test_client_auth_empty_whitespace_and_merge_boundaries() -> None:
         await resolve_turn_client_context(
             svc, principal=ok_p, project_id="prj_1", requested_tools=(tool_cli, tool_cli)
         )
-    with pytest.raises(ValidationFailedError, match="shadow"):
+    with pytest.raises(AuthorizationError, match="exceeds allowed tiers"):
         await resolve_turn_client_context(
-            svc, principal=ok_p, project_id="prj_1", requested_tools=(tool_srv,)
+            svc, principal=ok_p, project_id="prj_1", requested_tools=(tool_exec,)
         )
 
     revoked = app.model_copy(update={"revoked_at": datetime.now(UTC)})
@@ -257,6 +252,7 @@ async def test_client_auth_empty_whitespace_and_merge_boundaries() -> None:
             return revoked
 
     svc_rev = cast("AppServices", SimpleNamespace(client_app_repo=_RevokedRepo()))
+    assert await resolve_authenticated_client_app(svc_rev, ok_p) is None
     with pytest.raises(AuthorizationError):
         await require_authenticated_client_app(svc_rev, ok_p)
 

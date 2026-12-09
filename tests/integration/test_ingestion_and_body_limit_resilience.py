@@ -1,9 +1,8 @@
-"""Red-team integration proofs for B7 (upload worker thread, READY gating, bounds, 413)."""
+"""Integration tests for off-loop upload indexing, READY gating, read caps, and 413 limits."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 from http import HTTPStatus
@@ -26,7 +25,6 @@ from lai.domain.inference import (
     InferenceResponse,
 )
 from lai.domain.observability import LoggingConfig
-from lai.domain.tools import ToolExecutionContext
 from lai.ingestion import LocalBlobStore
 from lai.ingestion import pipeline as ingestion_pipeline
 from lai.orchestrator._direct import DirectDeps, run_direct_stream
@@ -35,7 +33,6 @@ from lai.orchestrator.aggregator import MapReduceAggregator
 from lai.orchestrator.classifier import classify_context_mode
 from lai.ports.inference import InferenceProviderPort
 from lai.scheduler import InferenceSpooler
-from lai.tools.plugins.read_lines import DEFAULT_MAX_CHARS_PER_CALL, ReadFileLinesPlugin
 from tests.integration._helpers import (
     IntegrationSpec,
     create_project,
@@ -92,10 +89,10 @@ def _reset_logging() -> Generator[None]:
     root.handlers.clear()
 
 
-async def test_b7_upload_worker_thread_pending_exclusion_direct_cap_and_read_lines(
+async def test_upload_worker_thread_pending_exclusion_direct_cap_and_blob_read_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """B7(a)+(b)+(c)+(e)+(h): Off-loop indexing, READY gating, direct cap, 32KiB read_lines."""
+    """Off-loop indexing, READY gating, direct budget cap, and 32 KiB blob read cap."""
     nginx = (_REPO_ROOT / "deploy" / "azure" / "nginx-lai.conf.example").read_text(encoding="utf-8")
     assert "client_max_body_size 2M;" in nginx
     assert "location /v1/files" in nginx
@@ -117,7 +114,7 @@ async def test_b7_upload_worker_thread_pending_exclusion_direct_cap_and_read_lin
 
         monkeypatch.setattr(ingestion_pipeline, "_decode_and_chunk", _slow_decode)
         headers = await mint_auth_headers(h.svc, "admin", _ADMIN)
-        prj = await create_project(h.client, headers, "p-b7")
+        prj = await create_project(h.client, headers, "p-resilience")
 
         ticks = 0
 
@@ -202,20 +199,16 @@ async def test_b7_upload_worker_thread_pending_exclusion_direct_cap_and_read_lin
             token_count=500_000,
         )
         await h.svc.file_repo.upsert_file(min_rec)
-        plugin = ReadFileLinesPlugin(h.svc.file_repo, h.svc.blob_store)
-        res = await plugin.execute(
-            {"file_id": min_rec.id, "start_line": 1, "end_line": 5},
-            ToolExecutionContext(
-                principal_id="u1", project_id=prj, session_id="s1", request_id="r1"
-            ),
+        max_chars = 32_768
+        bounded = await h.svc.blob_store.read_text_range(
+            Path(min_rec.blob_path), start_line=1, end_line=5, max_chars=max_chars
         )
-        out = json.loads(res.output)
-        assert out["truncated"] is True
-        assert len(out["content"]) <= DEFAULT_MAX_CHARS_PER_CALL
+        assert bounded
+        assert len(bounded) <= max_chars
 
 
-async def test_b7_map_reduce_caps_chunk_pagination_and_json_body_limit(tmp_path: Path) -> None:
-    """B7(d)+(f)+(g): Map-Reduce window cap, classifier fallback, chunk pagination, 413 cap."""
+async def test_map_reduce_caps_chunk_pagination_and_json_body_limit(tmp_path: Path) -> None:
+    """Map-Reduce window cap, classifier fallback, chunk pagination, and 413 body limit."""
     f1 = FileRecord(
         id="f1",
         project_id="p1",

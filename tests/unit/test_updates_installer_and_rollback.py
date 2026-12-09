@@ -1,4 +1,4 @@
-"""Red-team verification proofs for B6 (installer, checksums, hashed slots, and rollback)."""
+"""Unit tests for installer pinning, checksum enforcement, hashed slots, and rollback order."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _WHL = "lai-0.2.0-py3-none-any.whl"
-_WHL_BYTES = b"PK\x03\x04b6-proof-wheel"
+_WHL_BYTES = b"PK\x03\x04test-wheel-payload"
 _WHL_SHA = hashlib.sha256(_WHL_BYTES).hexdigest()
 _REQ = "requirements-lock.txt"
 _REQ_BYTES = (
@@ -112,8 +112,8 @@ def _reset_logging() -> Generator[None]:
     root.handlers.clear()
 
 
-def test_b6_installer_systemd_unit_and_example_configs() -> None:
-    """B6(a)+(d)+(f): Installer pins uv/Python 3.13/bootstrap; systemd unit & YAMLs hardened."""
+def test_installer_systemd_unit_and_example_configs() -> None:
+    """Installer pins uv/Python 3.13/bootstrap; systemd unit and example YAMLs are hardened."""
     installer = (_REPO_ROOT / "deploy" / "systemd" / "install-ubuntu.sh").read_text(
         encoding="utf-8"
     )
@@ -157,8 +157,8 @@ def test_b6_installer_systemd_unit_and_example_configs() -> None:
         assert float(parsed["updates"]["health_timeout_seconds"]) == 300.0, rel_path
 
 
-async def test_b6_fail_closed_local_wheel_and_hashed_slot_install(tmp_path: Path) -> None:
-    """B6(b)+(c): LocalWheelSource fails closed; slot install uses --require-hashes."""
+async def test_fail_closed_local_wheel_and_hashed_slot_install(tmp_path: Path) -> None:
+    """LocalWheelSource fails closed on missing checksums; slot install uses --require-hashes."""
     sink = _MemorySink()
     mgr = AlertManager(sinks=(sink,), cooldown_seconds=0.0)
     configure_observability(
@@ -194,10 +194,10 @@ async def test_b6_fail_closed_local_wheel_and_hashed_slot_install(tmp_path: Path
     assert str(wheel) in cmds[2]
 
 
-async def test_b6_rollback_order_stop_before_restore_and_abort_on_stop_failure(
+async def test_rollback_order_stop_before_restore_and_abort_on_stop_failure(
     tmp_path: Path,
 ) -> None:
-    """B6(e): _execute_rollback executes stop -> restore_backup -> activate_slot -> restart."""
+    """_execute_rollback executes stop -> restore_backup -> activate_slot -> restart."""
     events: list[str] = []
     wheel = tmp_path / _WHL
     wheel.write_bytes(_WHL_BYTES)

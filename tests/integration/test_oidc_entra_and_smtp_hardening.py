@@ -1,4 +1,4 @@
-"""Red-team verification proofs for B5 (Entra v2 OIDC hardening & SMTP secret guards)."""
+"""Integration tests for Entra v2 OIDC hardening and SMTP credential/TLS guards."""
 
 from __future__ import annotations
 
@@ -114,8 +114,8 @@ def _start_dummy_smtp_listener() -> tuple[
     return srv_sock, port, stop_evt, thread, received_bytes
 
 
-async def test_b5_entra_v2_oid_principal_split_aud_azp_admin_roles_and_guests() -> None:
-    """B5(a)+(b)+(c)+(d): Entra oid stability, aud/azp split, verified admin, guest block."""
+async def test_entra_v2_oid_principal_split_aud_azp_admin_roles_and_guests() -> None:
+    """Entra oid stability, aud/azp split, verified admin claims, and guest blocking."""
     priv, jwk_dict = _rsa_pair()
     kid = str(jwk_dict["kid"])
 
@@ -214,8 +214,8 @@ async def test_b5_entra_v2_oid_principal_split_aud_azp_admin_roles_and_guests() 
             await provider.authenticate(_creds(guest_tok))
 
 
-def test_b5_oidc_https_and_multitenant_validator_and_smtp_cleartext_validator() -> None:
-    """B5(e)+(f): Reject HTTP OIDC, /common|/organizations|/consumers, and remote plaintext SMTP."""
+def test_oidc_https_and_multitenant_validator_and_smtp_cleartext_validator() -> None:
+    """Reject HTTP OIDC, /common|/organizations|/consumers, and remote plaintext SMTP."""
     for bad_oidc in (
         {"oidc_issuer_url": "http://login.microsoftonline.com/tenant/v2.0"},
         {"oidc_jwks_url": "http://login.microsoftonline.com/tenant/discovery/v2.0/keys"},
@@ -252,8 +252,8 @@ def test_b5_oidc_https_and_multitenant_validator_and_smtp_cleartext_validator() 
         )
 
 
-async def test_b5_smtp_retarget_clears_password_and_sanitizes_banner(tmp_path: Path) -> None:
-    """B5(f): Retargeting SMTP clears boot password; remote NONE sends zero AUTH; banner clean."""
+async def test_smtp_retarget_clears_password_and_sanitizes_banner(tmp_path: Path) -> None:
+    """Retargeting SMTP clears boot password; remote NONE sends zero AUTH; banner clean."""
     srv_sock, port, stop_evt, thread, received_bytes = _start_dummy_smtp_listener()
     ev = AlertEvent(
         severity=AlertSeverity.CRITICAL,

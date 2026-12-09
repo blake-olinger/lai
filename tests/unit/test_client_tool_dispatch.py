@@ -39,7 +39,7 @@ from lai.domain.tools import (
 from lai.guardrails import CompositeGuardrailPipeline
 from lai.ports.guardrails import GuardrailProviderPort
 from lai.ports.repositories import ToolAuditRepositoryPort
-from lai.tools import GuardedToolExecutor, InMemoryToolRegistry
+from lai.tools import GuardedToolExecutor
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -164,7 +164,6 @@ async def test_client_dispatch_lease_scrub_truncation_and_payload_cap() -> None:
     repo = _FakeToolAuditRepo()
     client_map = _client_specs()
     executor = GuardedToolExecutor(
-        InMemoryToolRegistry(),
         repo,
         lease_ttl_seconds=60.0,
         max_output_chars=25,
@@ -237,9 +236,7 @@ async def test_client_result_guardrails_errors_and_expiry(tmp_path: Path) -> Non
         providers=[_SubstringBlocker()],
         log_dir=tmp_path / "glogs",
     ) as pipeline:
-        executor = GuardedToolExecutor(
-            InMemoryToolRegistry(), repo, guardrail_pipeline=pipeline, lease_ttl_seconds=60.0
-        )
+        executor = GuardedToolExecutor(repo, guardrail_pipeline=pipeline, lease_ttl_seconds=60.0)
 
         with pytest.raises(ClientToolDispatchError) as exec_exc:
             await executor.invoke(
@@ -255,7 +252,7 @@ async def test_client_result_guardrails_errors_and_expiry(tmp_path: Path) -> Non
                 ToolResult(tool_name="run_local", success=True, output="ok"),
                 principal_id="usr_1",
             )
-        await executor.approve_and_execute(exec_id, decided_by="adm", approved=True)
+        await executor.resolve_approval(exec_id, decided_by="adm", approved=True)
         with pytest.raises(GuardrailBlockedError):
             await executor.submit_client_result(
                 exec_id,
@@ -278,20 +275,20 @@ async def test_client_result_guardrails_errors_and_expiry(tmp_path: Path) -> Non
                 ToolResult(tool_name="x", success=True, output="ok"),
                 principal_id="usr_1",
             )
-        srv_rec = ToolApprovalRecord(
+        unbound_rec = ToolApprovalRecord(
             project_id="prj_1",
             session_id="ses_1",
             tool_name="s",
             arguments_json="{}",
             permission_tier=PermissionTier.READ,
-            reason="srv",
+            reason="unbound",
             status=ApprovalStatus.APPROVED,
             requested_by="usr_1",
         )
-        await repo.create_approval(srv_rec)
-        with pytest.raises(ValidationFailedError):
+        await repo.create_approval(unbound_rec)
+        with pytest.raises(AuthorizationError):
             await executor.submit_client_result(
-                srv_rec.id,
+                unbound_rec.id,
                 "app_1",
                 ToolResult(tool_name="s", success=True, output="ok"),
                 principal_id="usr_1",

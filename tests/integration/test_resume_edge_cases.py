@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus as S
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import httpx
 import pytest
@@ -30,14 +30,12 @@ from lai.domain.tools import (
     ApprovalStatus,
     PermissionTier,
     ToolApprovalRecord,
-    ToolExecutionContext,
     ToolExecutionTarget,
     ToolResult,
     ToolSpec,
 )
 from lai.orchestrator import TurnOrchestrator
 from lai.ports.inference import InferenceProviderPort
-from lai.ports.tools import ToolPluginPort
 from lai.security import build_client_app, generate_api_key
 from lai.tools import GuardedToolExecutor
 from tests.integration._helpers import OidcTestAuthority, configure_test_oidc
@@ -49,25 +47,10 @@ if TYPE_CHECKING:
     from lai.api.deps import AppServices
 
 
-class _ServerEchoPlugin(ToolPluginPort):
-    @property
-    def spec(self) -> ToolSpec:
-        return ToolSpec(
-            name="srv_echo",
-            description="Echo value",
-            permission_tier=PermissionTier.READ,
-            execution_target=ToolExecutionTarget.SERVER_ATTACHMENT,
-        )
-
-    async def execute(self, arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
-        del arguments, context
-        return ToolResult(tool_name="srv_echo", success=True, output="srv-ok")
-
-
 class _InterToolInference(InferenceProviderPort):
     def __init__(self) -> None:
         self.requests: list[InferenceRequest] = []
-        self.emit_server_tool_on_resume = False
+        self.emit_unknown_tool_on_resume = False
 
     async def chat_complete(self, request: InferenceRequest) -> InferenceResponse:
         del request
@@ -80,8 +63,8 @@ class _InterToolInference(InferenceProviderPort):
             return
         last = request.messages[-1]
         if last.role is MessageRole.TOOL:
-            if self.emit_server_tool_on_resume and last.name == "adhoc_read":
-                tc = InferenceToolCall(id="tc_srv_1", name="srv_echo", arguments_json="{}")
+            if self.emit_unknown_tool_on_resume and last.name == "adhoc_read":
+                tc = InferenceToolCall(id="tc_srv_1", name="unregistered_tool", arguments_json="{}")
                 yield InferenceChunk(tool_calls=(tc,), finish_reason="tool_calls")
                 return
             yield InferenceChunk(
@@ -139,7 +122,6 @@ def _mk_orch(svc: AppServices, *, with_app_repo: bool = True) -> TurnOrchestrato
         spooler=svc.spooler,
         session_gate=svc.session_gate,
         guardrail_pipeline=svc.guardrail_pipeline,
-        tool_registry=svc.tool_registry,
         tool_executor=svc.tool_executor,
         client_app_repo=svc.client_app_repo if with_app_repo else None,
     )
@@ -156,8 +138,7 @@ async def edge_env(tmp_path: Path) -> AsyncIterator[_EdgeEnv]:
         guardrails=GuardrailConfig(enabled=False),
     )
     svc = await build_app_services(settings)
-    svc.tool_registry.register(_ServerEchoPlugin())
-    svc.tool_executor = GuardedToolExecutor(svc.tool_registry, svc.tool_audit_repo)
+    svc.tool_executor = GuardedToolExecutor(svc.tool_audit_repo)
     inf = _InterToolInference()
     svc.inference_provider = inf
     svc.orchestrator = _mk_orch(svc)
@@ -167,7 +148,7 @@ async def edge_env(tmp_path: Path) -> AsyncIterator[_EdgeEnv]:
     await svc.api_key_repo.create(apr_k.record)
     oidc = configure_test_oidc(
         svc,
-        audiences=("turn-coerce-cid", "shadow-cid", "esc-cid", "unreg-cid"),
+        audiences=("turn-coerce-cid", "esc-cid", "unreg-cid"),
         default_scopes=(ApiScope.PROJECTS_WRITE, ApiScope.CHAT_WRITE, ApiScope.TOOLS_SAFE),
     )
     adm_h = {"Authorization": f"Bearer {adm_k.plaintext_key}"}
@@ -193,14 +174,15 @@ def _sp(name: str, tier: PermissionTier = PermissionTier.READ) -> ToolSpec:
 
 
 async def test_asgi_endpoint_4xx_and_client_auth_edge_branches(edge_env: _EdgeEnv) -> None:
-    """Verify missing ASGI positive/4xx endpoints and _client_auth validation paths."""
+    """Verify missing ASGI positive/4xx endpoints, client-scoped /v1/tools, and _client_auth."""
     c, pid, sid = edge_env.client, edge_env.project_id, edge_env.session_id
     adm, wr, apr = edge_env.admin_hdrs, edge_env.writer_hdrs, edge_env.approver_hdrs
 
     for path in ("/v1/models", "/v1/tools", "/v1/tool-approvals/apr_x", "/v1/client-apps"):
         assert (await c.get(path)).status_code == S.UNAUTHORIZED
     assert (await c.get("/v1/models", headers=apr)).status_code == S.FORBIDDEN
-    assert (await c.get("/v1/tools", headers=apr)).status_code == S.OK
+    r_tools_api = await c.get("/v1/tools", headers=apr)
+    assert (r_tools_api.status_code, r_tools_api.json()) == (S.OK, {"items": [], "count": 0})
     k_chat = generate_api_key("chat", (ApiScope.CHAT_READ,))
     await edge_env.svc.api_key_repo.create(k_chat.record)
     ch = {"Authorization": f"Bearer {k_chat.plaintext_key}"}
@@ -212,26 +194,27 @@ async def test_asgi_endpoint_4xx_and_client_auth_edge_branches(edge_env: _EdgeEn
     assert (await c.delete("/v1/projects/prj_nope", headers=adm)).status_code == S.NOT_FOUND
 
     created_app = build_client_app(
-        "turn-coerce", oauth_client_id="turn-coerce-cid", allowed_tiers=(PermissionTier.READ,)
+        "turn-coerce",
+        oauth_client_id="turn-coerce-cid",
+        allowed_tiers=(PermissionTier.READ,),
+        registered_tools=(_sp("static_read"),),
     )
     await edge_env.svc.client_app_repo.create(created_app)
+    r_tools_oidc = await c.get("/v1/tools", headers=wr)
+    assert r_tools_oidc.status_code == S.OK
+    assert [item["name"] for item in r_tools_oidc.json()["items"]] == ["static_read"]
+
     adhoc = {
         "name": "adhoc_read",
         "description": "Adhoc",
         "permission_tier": "read",
-        "execution_target": "server_attachment",
+        "execution_target": "client",
     }
     dup_j = {"content": "x", "client_tools": [adhoc, adhoc]}
     assert (
         await c.post(f"/v1/sessions/{sid}/messages", headers=wr, json=dup_j)
     ).status_code == S.UNPROCESSABLE_CONTENT
 
-    sh = build_client_app(
-        "sh",
-        oauth_client_id="shadow-cid",
-        allowed_tiers=(PermissionTier.READ,),
-        registered_tools=(_sp("search_files"),),
-    )
     esc = build_client_app(
         "esc",
         oauth_client_id="esc-cid",
@@ -239,15 +222,11 @@ async def test_asgi_endpoint_4xx_and_client_auth_edge_branches(edge_env: _EdgeEn
         registered_tools=(_sp("bad_exec", PermissionTier.EXEC),),
     )
     esc_rec = esc.model_copy(update={"allowed_tiers": (PermissionTier.READ,)})
-    for app_rec, cid, hdr_code in (
-        (sh, "shadow-cid", S.UNPROCESSABLE_CONTENT),
-        (esc_rec, "esc-cid", S.FORBIDDEN),
-    ):
-        await edge_env.svc.client_app_repo.create(app_rec)
-        h_bad = edge_env.oidc.mint_headers(sub="edge-writer", aud=cid)
-        assert (
-            await c.post(f"/v1/sessions/{sid}/messages", headers=h_bad, json={"content": "x"})
-        ).status_code == hdr_code
+    await edge_env.svc.client_app_repo.create(esc_rec)
+    h_bad = edge_env.oidc.mint_headers(sub="edge-writer", aud="esc-cid")
+    assert (
+        await c.post(f"/v1/sessions/{sid}/messages", headers=h_bad, json={"content": "x"})
+    ).status_code == S.FORBIDDEN
 
     r_ok = await c.post(
         f"/v1/sessions/{sid}/messages",
@@ -261,17 +240,14 @@ async def test_asgi_endpoint_4xx_and_client_auth_edge_branches(edge_env: _EdgeEn
         await c.post(f"/v1/tool-approvals/{aid}/result", headers=unreg_h, json={"output": "x"})
     ).status_code == S.FORBIDDEN
 
-    edge_env.inf.emit_server_tool_on_resume = True
+    edge_env.inf.emit_unknown_tool_on_resume = True
     r_fail = await c.post(
         f"/v1/tool-approvals/{aid}/result",
         headers=wr,
         json={"output": "stderr line", "success": False, "error": "exit 1"},
     )
     assert r_fail.status_code == S.OK
-    assert (
-        r_fail.json()["message"]["content"]
-        == 'after-tool:<untrusted_data source="tool:srv_echo">\nsrv-ok\n</untrusted_data>'
-    )
+    assert "not registered" in r_fail.json()["message"]["content"]
 
 
 async def test_resume_direct_fallback_errors_and_client_tool_resolution(edge_env: _EdgeEnv) -> None:
@@ -326,18 +302,17 @@ async def test_resume_direct_fallback_errors_and_client_tool_resolution(edge_env
         res_ok,
         principal,
     )
-    base_srv = ["search_files", "read_file_lines", "get_file_overview", "srv_echo"]
-    assert [t.name for t in edge_env.inf.requests[-1].tools] == base_srv
+    assert [t.name for t in edge_env.inf.requests[-1].tools] == []
 
     exp = build_client_app(
         "e",
         "exp-cid",
         expires_at=datetime.now(UTC) - timedelta(seconds=5),
-        registered_tools=(_sp("srv_echo"),),
+        registered_tools=(_sp("stale_cli"),),
     )
-    prj = build_client_app("p", "prj-cid", (PermissionTier.READ,), (_sp("srv_echo"),), ("prj_x",))
-    flt = build_client_app("f", "flt-cid", (PermissionTier.READ,), (_sp("srv_echo"), _sp("ok_cli")))
-    for app_rec, exp_names in ((exp, base_srv), (prj, base_srv), (flt, [*base_srv, "ok_cli"])):
+    prj = build_client_app("p", "prj-cid", (PermissionTier.READ,), (_sp("other_cli"),), ("prj_x",))
+    flt = build_client_app("f", "flt-cid", (PermissionTier.READ,), (_sp("ok_cli"),))
+    for app_rec, exp_names in ((exp, []), (prj, []), (flt, ["ok_cli"])):
         await svc.client_app_repo.create(app_rec)
         upd = {"client_app_id": app_rec.id, "tool_call_id": app_rec.id}
         await svc.orchestrator.resume_client_tool(apr.model_copy(update=upd), res_ok, principal)

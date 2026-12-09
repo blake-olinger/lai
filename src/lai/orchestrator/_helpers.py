@@ -11,7 +11,6 @@ from lai.domain.chat import Message, MessageRole, TokenUsage
 from lai.domain.errors import AuthorizationError, ConflictError, NotFoundError
 from lai.domain.files import FileStatus
 from lai.domain.inference import InferenceMessage, InferenceToolDef, ModelProfile
-from lai.domain.tools import ToolExecutionTarget
 from lai.orchestrator._citations import extract_citations
 from lai.orchestrator._history import repair_tool_call_history, trim_history_to_budget
 
@@ -24,7 +23,6 @@ if TYPE_CHECKING:
     from lai.domain.tools import ToolSpec
     from lai.ports.repositories import FileRepositoryPort, SessionRepositoryPort
     from lai.ports.storage import BlobStorePort
-    from lai.ports.tools import ToolRegistryPort
 
 _DEFAULT_HISTORY_SHARE_NUMERATOR = 1
 _DEFAULT_HISTORY_SHARE_DENOMINATOR = 2
@@ -224,30 +222,20 @@ def add_token_usage(base: TokenUsage, delta: TokenUsage) -> TokenUsage:
 
 
 def build_inference_tool_defs(
-    registry: ToolRegistryPort | None,
     *,
     enable_tools: bool,
     client_tools: Sequence[ToolSpec] = (),
     client_app_id: str | None = None,
 ) -> tuple[InferenceToolDef, ...]:
-    """Convert SERVER_ATTACHMENT specs and authenticated client_tools to InferenceToolDefs."""
-    if not enable_tools:
+    """Convert authenticated client-app ToolSpecs into InferenceToolDefs."""
+    if not enable_tools or not (client_app_id and client_app_id.strip()):
         return ()
     specs: list[ToolSpec] = []
     seen: set[str] = set()
-    if registry is not None:
-        for spec in registry.list_specs():
-            if (
-                spec.execution_target is ToolExecutionTarget.SERVER_ATTACHMENT
-                and spec.name not in seen
-            ):
-                specs.append(spec)
-                seen.add(spec.name)
-    if client_app_id and client_app_id.strip():
-        for spec in client_tools:
-            if spec.name not in seen:
-                specs.append(spec)
-                seen.add(spec.name)
+    for spec in client_tools:
+        if spec.name not in seen:
+            specs.append(spec)
+            seen.add(spec.name)
     return tuple(
         InferenceToolDef(
             name=spec.name,

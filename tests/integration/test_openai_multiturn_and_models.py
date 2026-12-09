@@ -7,7 +7,7 @@ import logging
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import httpx
 import pytest
@@ -27,9 +27,9 @@ from lai.guardrails import CompositeGuardrailPipeline, RegexPolicyGuardrailProvi
 from lai.ingestion import DeterministicHashEmbedder, LanceDbVectorStore, LocalIngestionPipeline
 from lai.orchestrator import TurnOrchestrator
 from lai.ports.inference import InferenceProviderPort
-from lai.ports.tools import ToolPluginPort
 from lai.security import generate_api_key
-from lai.tools import GuardedToolExecutor, build_default_tool_registry
+from lai.tools import GuardedToolExecutor
+from tests.integration._helpers import configure_test_oidc, register_client_app
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator
@@ -64,24 +64,6 @@ class _RecordingInference(InferenceProviderPort):
 
     async def health(self) -> di.BackendHealth:
         return di.BackendHealth(healthy=True, status="ok")
-
-
-class _ApprovalTool(ToolPluginPort):
-    @property
-    def spec(self) -> dt.ToolSpec:
-        return dt.ToolSpec(
-            name="deploy_patch",
-            description="Requires approval",
-            permission_tier=dt.PermissionTier.READ,
-            parameters_schema={"type": "object"},
-            requires_approval_by_default=True,
-        )
-
-    async def execute(
-        self, arguments: dict[str, Any], context: dt.ToolExecutionContext
-    ) -> dt.ToolResult:
-        del arguments, context
-        return dt.ToolResult(tool_name="deploy_patch", success=True, output="ok")
 
 
 @dataclass(slots=True)
@@ -132,11 +114,9 @@ async def _open_env(
     svc = await build_app_services(settings)
     emb = DeterministicHashEmbedder()
     vec = LanceDbVectorStore(data_dir / "lancedb", dimensions=emb.dimensions)
-    reg = build_default_tool_registry(svc.file_repo, svc.blob_store, embedder=emb, vector_store=vec)
-    reg.register(_ApprovalTool())
-    exe, inf = GuardedToolExecutor(reg, svc.tool_audit_repo), _RecordingInference()
+    exe, inf = GuardedToolExecutor(svc.tool_audit_repo), _RecordingInference()
     svc.embedder, svc.vector_store, svc.inference_provider = emb, vec, inf
-    svc.tool_registry, svc.tool_executor = reg, exe
+    svc.tool_executor = exe
     svc.ingestion_pipeline = LocalIngestionPipeline(
         blob_store=svc.blob_store, file_repo=svc.file_repo, embedder=emb, vector_store=vec
     )
@@ -162,7 +142,7 @@ async def _open_env(
             svc.session_gate,
             pipeline,
         )
-        svc.orchestrator = TurnOrchestrator(*args, reg, exe, emb, vec, prof)
+        svc.orchestrator = TurnOrchestrator(*args, exe, emb, vec, prof, svc.client_app_repo)
         app = create_app(settings, services=svc)
         try:
             async with httpx.AsyncClient(
@@ -325,14 +305,35 @@ async def test_multimodal_null_content_empty_422_and_approval_sse(tmp_path: Path
 
         fid = await _upload_notes(env)
         await env.svc.session_repo.create_session(Session(id="ses_apr", project_id="prj_mt"))
+        auth = configure_test_oidc(
+            env.svc, audiences=("oai-cli",), default_scopes=(ApiScope.ADMIN,)
+        )
+        deploy_spec = dt.ToolSpec(
+            name="deploy_patch",
+            description="Requires approval",
+            permission_tier=dt.PermissionTier.READ,
+            parameters_schema={"type": "object"},
+            requires_approval_by_default=True,
+        )
+        await register_client_app(
+            env.svc,
+            "oai-cli",
+            oauth_client_id="oai-cli",
+            allowed_tiers=(dt.PermissionTier.READ,),
+            registered_tools=(deploy_spec,),
+        )
         env.inf.pending_tool_call = di.InferenceToolCall(
             id="tc", name="deploy_patch", arguments_json="{}"
         )
         sse_body: dict[str, object] = {"messages": [_m("user", "Run")], "file_ids": [fid]}
-        r_sse = await _post(
-            env,
-            {**sse_body, "context_mode": "retrieval", "stream": True},
-            {"X-LAI-Session-Id": "ses_apr"},
+        r_sse = await env.client.post(
+            "/v1/chat/completions",
+            headers={
+                **auth.mint_headers(aud="oai-cli"),
+                "X-LAI-Project-Id": "prj_mt",
+                "X-LAI-Session-Id": "ses_apr",
+            },
+            json={**sse_body, "context_mode": "retrieval", "stream": True},
         )
         assert r_sse.status_code == HTTPStatus.OK
         frames = [
@@ -342,4 +343,4 @@ async def test_multimodal_null_content_empty_422_and_approval_sse(tmp_path: Path
         ]
         deltas = [f["choices"][0]["delta"].get("content") or "" for f in frames]
         assert any("[Tool approval required:" in d and "(deploy_patch)]" in d for d in deltas)
-        assert frames[-1]["choices"][0]["finish_reason"] == "stop"
+        assert frames[-1]["choices"][0]["finish_reason"] == "tool_calls"

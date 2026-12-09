@@ -178,7 +178,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         decision_note TEXT,
         created_at TEXT NOT NULL,
         decided_at TEXT,
-        execution_target TEXT NOT NULL DEFAULT 'server_attachment',
+        execution_target TEXT NOT NULL DEFAULT 'client',
         client_app_id TEXT,
         tool_call_id TEXT,
         allowed_file_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -234,8 +234,7 @@ _MESSAGES_MIGRATIONS: tuple[tuple[str, str], ...] = (
 _TOOL_APPROVALS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     (
         "execution_target",
-        "ALTER TABLE tool_approvals ADD COLUMN "
-        "execution_target TEXT NOT NULL DEFAULT 'server_attachment';",
+        "ALTER TABLE tool_approvals ADD COLUMN execution_target TEXT NOT NULL DEFAULT 'client';",
     ),
     ("client_app_id", "ALTER TABLE tool_approvals ADD COLUMN client_app_id TEXT;"),
     ("tool_call_id", "ALTER TABLE tool_approvals ADD COLUMN tool_call_id TEXT;"),

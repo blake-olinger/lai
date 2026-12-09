@@ -1,4 +1,4 @@
-"""Red-team integration proofs for B8 (stateless client-tools FK & post-header keepalive)."""
+"""Integration tests for stateless client-tools validation and post-header keepalive errors."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from http import HTTPStatus
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 import pytest
 
@@ -94,12 +94,12 @@ class _BrokenExecutor(ToolExecutorPort):
         context: ToolExecutionContext,
         *,
         client_tools: Mapping[str, ToolSpec] | None = None,
-    ) -> ToolResult:
+    ) -> NoReturn:
         del tool_name, arguments, context, client_tools
         msg = "SQLite FK failure"
         raise StorageFailureError(msg)
 
-    async def approve_and_execute(
+    async def resolve_approval(
         self,
         approval_id: str,
         decided_by: str,
@@ -138,10 +138,10 @@ def _reset_logging() -> Generator[None]:
     root.handlers.clear()
 
 
-async def test_b8_stateless_client_tools_storage_error_and_post_header_keepalive(
+async def test_stateless_client_tools_storage_error_and_post_header_keepalive(
     tmp_path: Path,
 ) -> None:
-    """B8(a)+(b)+(c): Stateless client_tools 422, StorageFailureError, keepalive JSON error."""
+    """Stateless client_tools 422, StorageFailureError propagation, and keepalive JSON errors."""
     with pytest.raises(StorageFailureError):
         await invoke_single_tool(
             _BrokenExecutor(),

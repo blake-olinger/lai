@@ -327,12 +327,12 @@ async def test_client_app_repository_and_legacy_schema_migration(tmp_path: Path)
         msgs = await db_mod.SqliteSessionRepository(db).list_messages("ses_1")
         assert (len(msgs), msgs[0].tool_calls) == (1, ())
         apr = _must(await db_mod.SqliteToolAuditRepository(db).get_approval("apr_1"))
-        assert apr.execution_target is dt.ToolExecutionTarget.SERVER_ATTACHMENT
+        assert apr.execution_target is dt.ToolExecutionTarget.CLIENT
         assert (apr.allowed_file_ids, apr.principal_scopes, apr.execution_result) == ((), (), None)
 
         apps = db_mod.SqliteClientAppRepository(db)
         assert (isinstance(apps, rp.ClientAppRepositoryPort), await apps.list_all()) == (True, [])
-        now = datetime(2026, 11, 17, 12, 0, tzinfo=UTC)
+        now = datetime.now(UTC)
         spec = dt.ToolSpec(name="run_ps", description="PS", permission_tier=dt.PermissionTier.EXEC)
         tiers, exp = (dt.PermissionTier.READ, dt.PermissionTier.EXEC), now + timedelta(days=7)
         rec = build_client_app("cli", "oauth-c1", tiers, (spec,), ("prj_1",), expires_at=exp)

@@ -1,130 +1,124 @@
-"""End-to-end unit tests wiring GuardedToolExecutor with SQLite repositories and LocalBlobStore."""
+"""End-to-end unit tests wiring client-only GuardedToolExecutor with SQLite repositories."""
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING
 
 import pytest
 
 from lai.db import (
     SqliteDatabase,
-    SqliteFileRepository,
     SqliteProjectRepository,
     SqliteSessionRepository,
     SqliteToolAuditRepository,
 )
 from lai.domain.auth import ApiScope
 from lai.domain.chat import Session
-from lai.domain.errors import AuthorizationError
-from lai.domain.files import FileChunk, FileKind, FileRecord, FileStatus
+from lai.domain.errors import AuthorizationError, ClientToolDispatchError, NotFoundError
 from lai.domain.projects import Project
-from lai.domain.tools import PolicyDecision, ToolExecutionContext
-from lai.ingestion.blob_store import LocalBlobStore
-from lai.tools import GuardedToolExecutor, build_default_tool_registry
+from lai.domain.tools import (
+    ApprovalStatus,
+    PermissionTier,
+    PolicyDecision,
+    ToolExecutionContext,
+    ToolResult,
+    ToolSpec,
+)
+from lai.tools import GuardedToolExecutor
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
     from pathlib import Path
 
 EXPECTED_AUDITS = 4
 
 
-async def _bytes_stream(payload: bytes) -> AsyncIterator[bytes]:
-    yield payload
-
-
-async def test_executor_invokes_all_phase1_plugins_and_audits_isolation(tmp_path: Path) -> None:
-    """GuardedToolExecutor runs Phase 1 plugins against real SQLite + LocalBlobStore."""
-    blob_store = LocalBlobStore(tmp_path / "blobs")
+async def test_executor_client_only_dispatch_approval_result_and_audit(tmp_path: Path) -> None:
+    """GuardedToolExecutor persists client leases, approvals, results, and audits in SQLite."""
     async with SqliteDatabase(tmp_path / "lai.db") as db:
         projects = SqliteProjectRepository(db)
         sessions = SqliteSessionRepository(db)
-        file_repo = SqliteFileRepository(db)
         audit_repo = SqliteToolAuditRepository(db)
 
         await projects.create(Project(id="prj_1", name="Project 1"))
-        await projects.create(Project(id="prj_2", name="Project 2"))
         await sessions.create_session(Session(id="ses_1", project_id="prj_1", title="Session 1"))
 
-        blob_1, size_1, sha_1 = await blob_store.write_stream(
-            "prj_1", "fil_1", "app.py", _bytes_stream(b"print('hi')\n")
+        executor = GuardedToolExecutor(audit_repo, lease_ttl_seconds=120.0)
+        read_spec = ToolSpec(
+            name="read_local_file",
+            description="Read a local client file",
+            permission_tier=PermissionTier.READ,
         )
-        blob_2, size_2, sha_2 = await blob_store.write_stream(
-            "prj_2", "fil_2", "secret.py", _bytes_stream(b"SECRET = 'x'\n")
+        exec_spec = ToolSpec(
+            name="run_local_cmd",
+            description="Run a local command",
+            permission_tier=PermissionTier.EXEC,
         )
-        await file_repo.upsert_file(
-            FileRecord(
-                id="fil_1",
-                project_id="prj_1",
-                filename="app.py",
-                size_bytes=size_1,
-                sha256=sha_1,
-                blob_path=str(blob_1),
-                kind=FileKind.CODE,
-                status=FileStatus.READY,
-                chunk_count=1,
-            )
-        )
-        await file_repo.replace_chunks(
-            "fil_1",
-            [
-                FileChunk(
-                    id="chk_1",
-                    file_id="fil_1",
-                    project_id="prj_1",
-                    chunk_index=0,
-                    start_line=1,
-                    end_line=1,
-                    token_count=4,
-                    text="print('hi')",
-                )
-            ],
-        )
-        await file_repo.upsert_file(
-            FileRecord(
-                id="fil_2",
-                project_id="prj_2",
-                filename="secret.py",
-                size_bytes=size_2,
-                sha256=sha_2,
-                blob_path=str(blob_2),
-                kind=FileKind.CODE,
-                status=FileStatus.READY,
-            )
-        )
+        client_tools = {"read_local_file": read_spec, "run_local_cmd": exec_spec}
 
-        registry = build_default_tool_registry(file_repo, blob_store)
-        executor = GuardedToolExecutor(registry, audit_repo)
-        ctx = ToolExecutionContext(
+        with pytest.raises(NotFoundError):
+            await executor.invoke(
+                "search_files",
+                {"query": "hi"},
+                ToolExecutionContext(
+                    project_id="prj_1",
+                    session_id="ses_1",
+                    principal_id="usr_1",
+                    principal_scopes=(ApiScope.TOOLS_SAFE,),
+                ),
+            )
+
+        ctx_read = ToolExecutionContext(
             project_id="prj_1",
             session_id="ses_1",
             principal_id="usr_1",
             principal_scopes=(ApiScope.TOOLS_SAFE,),
+            client_app_id="app_1",
+            client_allowed_tiers=(PermissionTier.READ, PermissionTier.EXEC),
+            tool_call_id="tc_1",
         )
+        with pytest.raises(ClientToolDispatchError) as read_exc:
+            await executor.invoke(
+                "read_local_file", {"path": "README.md"}, ctx_read, client_tools=client_tools
+            )
+        assert read_exc.value.requires_approval is False
+        assert read_exc.value.expires_at is not None
 
-        search_res = await executor.invoke("search_files", {"query": "hi"}, ctx)
-        assert search_res.success is True
-        assert json.loads(search_res.output)["results"][0]["chunk_id"] == "chk_1"
-
-        read_res = await executor.invoke("read_file_lines", {"file_id": "fil_1"}, ctx)
-        assert read_res.success is True
-        assert json.loads(read_res.output)["content"] == "print('hi')"
-
-        overview_res = await executor.invoke("get_file_overview", {"file_id": "fil_1"}, ctx)
-        assert overview_res.success is True
-        assert json.loads(overview_res.output)["filename"] == "app.py"
+        sanitized = await executor.submit_client_result(
+            read_exc.value.approval_id,
+            "app_1",
+            ToolResult(tool_name="read_local_file", success=True, output="hello from windows"),
+            principal_id="usr_1",
+        )
+        assert sanitized.output == "hello from windows"
 
         with pytest.raises(AuthorizationError):
-            await executor.invoke("get_file_overview", {"file_id": "fil_2"}, ctx)
+            await executor.invoke(
+                "run_local_cmd", {"cmd": "dir"}, ctx_read, client_tools=client_tools
+            )
+
+        ctx_exec = ctx_read.model_copy(
+            update={"principal_scopes": (ApiScope.TOOLS_EXEC,), "tool_call_id": "tc_2"}
+        )
+        with pytest.raises(ClientToolDispatchError) as exec_exc:
+            await executor.invoke(
+                "run_local_cmd", {"cmd": "dir"}, ctx_exec, client_tools=client_tools
+            )
+        assert exec_exc.value.requires_approval is True
+
+        resolved = await executor.resolve_approval(
+            exec_exc.value.approval_id,
+            decided_by="admin_1",
+            approved=True,
+            note="approved",
+        )
+        assert resolved.status is ApprovalStatus.APPROVED
+        assert resolved.expires_at is not None
 
         audits = await audit_repo.list_audits("prj_1", "ses_1")
         assert len(audits) == EXPECTED_AUDITS
-        assert all(a.policy_decision is PolicyDecision.ALLOW for a in audits)
-        assert [a.success for a in reversed(audits)] == [True, True, True, False]
-        assert [a.tool_name for a in reversed(audits)] == [
-            "search_files",
-            "read_file_lines",
-            "get_file_overview",
-            "get_file_overview",
+        assert [a.policy_decision for a in reversed(audits)] == [
+            PolicyDecision.ALLOW,
+            PolicyDecision.ALLOW,
+            PolicyDecision.DENY,
+            PolicyDecision.REQUIRE_APPROVAL,
         ]

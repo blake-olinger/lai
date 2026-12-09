@@ -211,7 +211,7 @@ def test_build_client_app_validation_and_secret_removal() -> None:
         name="run_local",
         description="Run local command",
         permission_tier=PermissionTier.EXEC,
-        execution_target=ToolExecutionTarget.SERVER_ATTACHMENT,
+        execution_target=ToolExecutionTarget.CLIENT,
     )
     app = build_client_app(
         "  Desktop Helper  ",

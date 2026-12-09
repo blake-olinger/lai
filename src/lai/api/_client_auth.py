@@ -33,12 +33,8 @@ def _check_tool_spec(
     spec: ToolSpec,
     *,
     app: ClientAppRecord,
-    server_tool_names: set[str],
 ) -> ToolSpec:
-    """Validate one client tool spec against server names and app tier bounds."""
-    if spec.name in server_tool_names:
-        msg = f"Client tool {spec.name!r} cannot shadow built-in server tool."
-        raise ValidationFailedError(msg, details={"tool_name": spec.name})
+    """Validate one client tool spec against the registered app tier bounds."""
     if spec.permission_tier not in app.allowed_tiers:
         msg = (
             f"Client tool {spec.name!r} requires tier {spec.permission_tier.value!r}, "
@@ -59,15 +55,10 @@ def _validate_and_coerce_tools(
     *,
     app: ClientAppRecord,
     requested_tools: Sequence[ToolSpec],
-    server_tool_names: set[str],
 ) -> tuple[ToolSpec, ...]:
     merged: dict[str, ToolSpec] = {}
     for spec in app.registered_tools:
-        merged[spec.name] = _check_tool_spec(
-            spec,
-            app=app,
-            server_tool_names=server_tool_names,
-        )
+        merged[spec.name] = _check_tool_spec(spec, app=app)
 
     seen_requested: set[str] = set()
     for spec in requested_tools:
@@ -75,13 +66,23 @@ def _validate_and_coerce_tools(
             msg = f"Duplicate client tool name {spec.name!r}."
             raise ValidationFailedError(msg, details={"tool_name": spec.name})
         seen_requested.add(spec.name)
-        merged[spec.name] = _check_tool_spec(
-            spec,
-            app=app,
-            server_tool_names=server_tool_names,
-        )
+        merged[spec.name] = _check_tool_spec(spec, app=app)
 
     return tuple(merged.values())
+
+
+async def resolve_authenticated_client_app(
+    services: AppServices,
+    principal: AuthPrincipal,
+) -> ClientAppRecord | None:
+    """Return the active ClientAppRecord for an OIDC caller, or None if unbound/inactive."""
+    oauth_cid = (principal.oauth_client_id or "").strip()
+    if not oauth_cid:
+        return None
+    app = await services.client_app_repo.get_by_oauth_client_id(oauth_cid)
+    if app is None or not app.is_active():
+        return None
+    return app
 
 
 async def resolve_turn_client_context(
@@ -127,16 +128,7 @@ async def resolve_turn_client_context(
         return ResolvedClientContext(None, (), ())
 
     await services.client_app_repo.touch_last_used(app.id, utc_now())
-    server_names = {
-        spec.name
-        for spec in services.tool_registry.list_specs()
-        if spec.execution_target is ToolExecutionTarget.SERVER_ATTACHMENT
-    }
-    merged_tools = _validate_and_coerce_tools(
-        app=app,
-        requested_tools=requested_tools,
-        server_tool_names=server_names,
-    )
+    merged_tools = _validate_and_coerce_tools(app=app, requested_tools=requested_tools)
     return ResolvedClientContext(
         client_app_id=app.id,
         client_allowed_tiers=app.allowed_tiers,

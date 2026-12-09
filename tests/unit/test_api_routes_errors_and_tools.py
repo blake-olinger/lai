@@ -24,7 +24,6 @@ if TYPE_CHECKING:
     from tests._helpers import FailingEventStream
 
 HTTP_CLIENT_DISCONNECTED = 499
-EXPECTED_MIN_TOOLS = 3
 _CHAT_URL = "/v1/chat/completions"
 _CHAT_JSON: dict[str, object] = {
     "model": "gemma4-26b-a4b",
@@ -33,26 +32,36 @@ _CHAT_JSON: dict[str, object] = {
 
 
 async def test_tools_list_and_approval_resolve_requires_admin(tmp_path: Path) -> None:
-    """Verify /v1/tools listing and admin-gated approval resolution."""
+    """Verify /v1/tools returns no server tools and approval resolution requires admin scope."""
     async with open_routes_env(tmp_path) as env:
         hdrs = bearer_headers(env.toks["writer"])
-        assert (await env.client.get("/v1/tools", headers=hdrs)).json()["count"] >= (
-            EXPECTED_MIN_TOOLS
-        )
+        assert (await env.client.get("/v1/tools", headers=hdrs)).json() == {"items": [], "count": 0}
         pid = (await env.client.post("/v1/projects", headers=hdrs, json={"name": "tp"})).json()[
             "id"
         ]
         sid = (
             await env.client.post("/v1/sessions", headers=hdrs, json={"project_id": pid})
         ).json()["id"]
+        spec = dt.ToolSpec(
+            name="read_note",
+            description="Guarded client read note tool",
+            permission_tier=dt.PermissionTier.READ,
+            requires_approval_by_default=True,
+        )
         ctx = dt.ToolExecutionContext(
             project_id=pid,
             session_id=sid,
             principal_id="usr_t",
             principal_scopes=(ApiScope.TOOLS_SAFE,),
+            client_app_id="app_test",
+            client_allowed_tiers=(dt.PermissionTier.READ,),
+            tool_call_id="tc_1",
         )
-        with pytest.raises(errs.ToolApprovalRequiredError) as exc_info:
-            await env.svc.tool_executor.invoke("read_note", {"note": "hi"}, ctx)
+        with pytest.raises(errs.ClientToolDispatchError) as exc_info:
+            await env.svc.tool_executor.invoke(
+                "read_note", {"note": "hi"}, ctx, client_tools={"read_note": spec}
+            )
+        assert exc_info.value.requires_approval is True
         apr_url = f"/v1/tool-approvals/{exc_info.value.approval_id}/resolve"
         assert (
             await env.client.post(apr_url, headers=hdrs, json={"approved": True})
@@ -60,7 +69,8 @@ async def test_tools_list_and_approval_resolve_requires_admin(tmp_path: Path) ->
         r_a = await env.client.post(
             apr_url, headers=bearer_headers(env.toks["admin"]), json={"approved": True}
         )
-        assert r_a.json()["status"] == dt.ApprovalStatus.EXECUTED.value
+        assert r_a.json()["status"] == dt.ApprovalStatus.APPROVED.value
+        assert r_a.json()["expires_at"] is not None
 
 
 @pytest.mark.parametrize(

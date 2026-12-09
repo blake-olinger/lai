@@ -28,7 +28,6 @@ from lai.security import (
     build_client_app,
     generate_api_key,
 )
-from lai.tools import GuardedToolExecutor, build_default_tool_registry
 from tests._helpers import bearer_headers
 
 if TYPE_CHECKING:
@@ -44,7 +43,6 @@ if TYPE_CHECKING:
     from lai.ports.inference import InferenceProviderPort
     from lai.ports.orchestrator import OrchestratorPort
     from lai.ports.scheduler import InferenceSpoolerPort
-    from lai.ports.tools import ToolPluginPort
 
 _RSA_PUBLIC_EXPONENT = 65537
 _RSA_KEY_SIZE = 2048
@@ -158,7 +156,6 @@ class IntegrationSpec:
     inference_provider: InferenceProviderPort | None = None
     spooler: InferenceSpoolerPort | None = None
     use_hash_embedder: bool = False
-    tools: Sequence[ToolPluginPort] = ()
     raise_app_exceptions: bool = True
     asgi_wrapper: Callable[[ASGIApp], ASGIApp] | None = None
 
@@ -182,7 +179,6 @@ def _wire_upfront_services(
     updates: dict[str, Any] = {}
     embedder = svc.embedder
     vector_store = svc.vector_store
-    tool_registry = svc.tool_registry
     tool_executor = svc.tool_executor
 
     if spec.use_hash_embedder:
@@ -198,19 +194,6 @@ def _wire_upfront_services(
             embedder=embedder,
             vector_store=vector_store,
         )
-        tool_registry = build_default_tool_registry(
-            svc.file_repo, svc.blob_store, embedder=embedder, vector_store=vector_store
-        )
-        tool_executor = GuardedToolExecutor(
-            tool_registry,
-            svc.tool_audit_repo,
-            guardrail_pipeline=svc.guardrail_pipeline,
-        )
-        updates["tool_registry"] = tool_registry
-        updates["tool_executor"] = tool_executor
-
-    for tool in spec.tools:
-        tool_registry.register(tool)
 
     inference = spec.inference_provider or svc.inference_provider
     spooler = spec.spooler or svc.spooler
@@ -220,10 +203,7 @@ def _wire_upfront_services(
         updates["spooler"] = spec.spooler
 
     needs_orchestrator = spec.orchestrator is None and (
-        spec.use_hash_embedder
-        or spec.inference_provider is not None
-        or spec.spooler is not None
-        or bool(spec.tools)
+        spec.use_hash_embedder or spec.inference_provider is not None or spec.spooler is not None
     )
     if needs_orchestrator:
         profile = get_model_profile(settings.default_model_profile, settings.custom_profiles)
@@ -238,7 +218,6 @@ def _wire_upfront_services(
             spooler=spooler,
             session_gate=svc.session_gate,
             guardrail_pipeline=svc.guardrail_pipeline,
-            tool_registry=tool_registry,
             tool_executor=tool_executor,
             embedder=orch_embedder,
             vector_store=orch_vector_store,

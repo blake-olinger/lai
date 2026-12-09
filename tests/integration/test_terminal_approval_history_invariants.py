@@ -1,4 +1,4 @@
-"""Red-team integration proofs for B9(d)+(e) (denied/expired/blocked/abandoned/trim history)."""
+"""Integration tests for terminal approval states and history-trim tool invariants."""
 
 from __future__ import annotations
 
@@ -36,7 +36,9 @@ from tests.integration._helpers import (
     open_services_harness,
     register_client_app,
 )
-from tests.integration.test_redteam_b9_history_and_tools import assert_gemma4_jinja_tool_invariants
+from tests.integration.test_history_window_and_tool_batches import (
+    assert_gemma4_jinja_tool_invariants,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator
@@ -112,8 +114,8 @@ def _reset_logging() -> Generator[None]:
     root.handlers.clear()
 
 
-async def test_b9_denied_expired_blocked_abandoned_and_atomic_trim(tmp_path: Path) -> None:
-    """B9(d)+(e): Denied, expired, guardrail-blocked, abandoned, and trimmed histories valid."""
+async def test_denied_expired_blocked_abandoned_and_atomic_trim(tmp_path: Path) -> None:
+    """Denied, expired, guardrail-blocked, abandoned, and trimmed histories remain valid."""
     tc1 = InferenceToolCall(id="tc_deny", name="cli_exec", arguments_json="{}")
     tc2 = InferenceToolCall(id="tc_exp", name="cli_exec", arguments_json="{}")
     tc3 = InferenceToolCall(id="tc_blk", name="cli_exec", arguments_json="{}")

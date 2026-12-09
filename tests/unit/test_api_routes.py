@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from http import HTTPStatus as S
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import httpx
 import pytest
@@ -19,13 +19,11 @@ from lai.api.runtime import build_app_services, close_app_services
 from lai.config.settings import LaiSettings
 from lai.domain import chat as dc
 from lai.domain import errors as errs
-from lai.domain import tools as dt
 from lai.domain.auth import ApiScope, AuthPrincipal
 from lai.domain.files import FileStatus
 from lai.domain.observability import LoggingConfig
 from lai.inference import GpuTelemetry
 from lai.ingestion import DeterministicHashEmbedder, LanceDbVectorStore, LocalIngestionPipeline
-from lai.ports.tools import ToolPluginPort
 from lai.security import generate_api_key
 from tests._helpers import StubOrchestratorBase, bearer_headers
 
@@ -39,25 +37,6 @@ _CHAT_JSON: dict[str, object] = {
     "model": "gemma4-26b-a4b",
     "messages": [{"role": "user", "content": "hi"}],
 }
-
-
-class GatedReadTool(ToolPluginPort):
-    """Guarded read tool plugin used to exercise tool approval routes."""
-
-    @property
-    def spec(self) -> dt.ToolSpec:
-        return dt.ToolSpec(
-            name="read_note",
-            description="Guarded read note tool",
-            permission_tier=dt.PermissionTier.READ,
-            requires_approval_by_default=True,
-        )
-
-    async def execute(
-        self, arguments: dict[str, Any], context: dt.ToolExecutionContext
-    ) -> dt.ToolResult:
-        del arguments, context
-        return dt.ToolResult(tool_name="read_note", success=True, output="saved")
 
 
 class FakeOrch(StubOrchestratorBase):
@@ -155,7 +134,6 @@ async def open_routes_env(
             utilization_percent=5,
         ),
     )
-    svc.tool_registry.register(GatedReadTool())
 
     tokens: dict[str, str] = {}
     writer_scopes = (
