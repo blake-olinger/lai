@@ -15,6 +15,14 @@ models/
 bin/
 config/config.yaml
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
 *.gguf
 *.db
 *.sqlite*
