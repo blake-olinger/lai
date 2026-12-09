@@ -1,6 +1,6 @@
 # LAI Local AI Server API Reference
 
-- **API Version**: `0.1.0`
+- **API Version**: `0.2.0`
 - **OpenAPI Specification**: `3.1.0`
 - **Interactive Docs**: [GitHub Pages Scalar Reference](https://blake-olinger.github.io/lai/)
 
@@ -1541,7 +1541,7 @@ Unauthenticated liveness probe payload.
 | Field | Type | Required | Details |
 | --- | --- | --- | --- |
 | `status` | string | no | const=`'ok'`; default=`'ok'` |
-| `version` | string | no | default=`'0.1.0'` |
+| `version` | string | no | default=`'0.2.0'` |
 
 <a id="schema-hourlyusagebucket"></a>
 ### `HourlyUsageBucket`
