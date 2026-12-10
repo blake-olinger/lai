@@ -30,7 +30,9 @@ _ENDPOINT = "http://127.0.0.1:8082/completion"
 _EXAMPLE_CONFIGS = (
     _REPO_ROOT / "config" / "config.example.yaml",
     _REPO_ROOT / "deploy" / "azure" / "config.azure-prod.example.yaml",
+    _REPO_ROOT / "deploy" / "azure" / "config.azure-24gb.example.yaml",
     _REPO_ROOT / "deploy" / "cloudflare" / "config.test.example.yaml",
+    _REPO_ROOT / "deploy" / "gcp" / "config.gcp-24gb.example.yaml",
 )
 
 
@@ -152,7 +154,7 @@ async def test_probability_prefix_matching_and_low_mass_fail_closed() -> None:
 
 
 def test_defaults_and_all_example_yamls_use_8192_single_slot() -> None:
-    """Default GuardrailConfig and all 3 example YAML files set ctx_size=8192, parallel=1."""
+    """Default GuardrailConfig and all 5 example YAML files set ctx_size=8192, parallel=1."""
     default_cfg = GuardrailConfig()
     assert (default_cfg.ctx_size, default_cfg.parallel_slots) == (8192, 1)
     args = build_shieldgemma_server_args(default_cfg, Path("/models/sg.gguf"))

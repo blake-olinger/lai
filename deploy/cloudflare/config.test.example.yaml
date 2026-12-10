@@ -54,11 +54,12 @@ oidc_default_scopes:
   - "chat:write"
   - "tools:safe"
 
-# Trust Cloudflare CF-Connecting-IP ONLY because cloudflared forwards locally to 127.0.0.1:8400
+# Boot-locked Cloudflare Named Tunnel topology:
+# cloudflared forwards locally to 127.0.0.1:8400, so CF-Connecting-IP is trusted on loopback only.
+edge_mode: "cloudflare_tunnel"
 trust_cloudflare_headers: true
-trusted_proxy_cidrs:
-  - "127.0.0.1/32"
-  - "::1/128"
+trusted_proxy_cidrs: []
+proxy_ip_header: "cf-connecting-ip"
 
 # Optional Cloudflare Access JWT verification at the tunnel edge
 cf_access_enabled: false

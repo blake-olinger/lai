@@ -22,12 +22,16 @@ max_queued_jobs: 64
 keepalive_interval_seconds: 10.0
 json_keepalive_threshold_seconds: 20.0
 rate_limit_rpm: 120
+tenant_rate_limit_rpm: 1200
 ip_rate_limit_rpm: 240
 
-# Multi-tenant per-principal quotas (enforced for all non-admin principals)
+# Two-tier per-user and per-tenant quotas (enforced for all non-admin principals)
 max_projects_per_principal: 10
 max_storage_bytes_per_principal: 1073741824 # 1 GiB
 max_queued_jobs_per_principal: 4
+max_projects_per_tenant: 200
+max_storage_bytes_per_tenant: 10737418240 # 10 GiB
+max_queued_jobs_per_tenant: 32
 
 # Browser CORS allowlist (exact http:// or https:// origins; wildcard "*" is rejected)
 cors_allowed_origins: []
@@ -69,6 +73,38 @@ oidc_admin_emails: [] # Only grants ADMIN when `email_verified: true` or Entra `
 oidc_admin_roles: [] # Entra App Roles (`roles` claim) granting ADMIN (e.g. ["LAI.Admin"])
 oidc_admin_subjects: [] # Immutable `oid` (Entra) or `sub` identifiers granting ADMIN
 
+# Native 1..N multi-issuer OIDC tenants (v0.3.0+ — recommended over legacy scalar oidc_* fields above)
+# Do not mix explicit `oidc_tenants` with non-empty legacy scalar `oidc_audiences`/`oidc_allowed_*`.
+# Boot-locked issuer allowlist: runtime OIDC hot-swap endpoints can only add/edit tenants within this list.
+allowed_oidc_issuers: []
+allowed_oidc_jwks_urls: []
+oidc_tenants: []
+# Example multi-tenant configuration (see deploy/gcp/config.gcp-24gb.example.yaml & deploy/azure/config.azure-24gb.example.yaml):
+# allowed_oidc_issuers:
+#   - "https://accounts.google.com"
+#   - "https://login.microsoftonline.com/<ENTRA_TENANT_ID>/v2.0"
+# oidc_tenants:
+#   - tenant_id: "operator-google"
+#     preset: "google" # Auto-populates issuer_url & jwks_url for Google OIDC
+#     mode: "user" # Recommend separate mode="user" and mode="spn" entries
+#     external: false
+#     audiences: ["<GOOGLE_OAUTH_CLIENT_ID>"]
+#     allowed_emails: ["operator@example.com"]
+#     admin_emails: ["operator@example.com"]
+#   - tenant_id: "customer-spn"
+#     mode: "spn" # M2M client_credentials; requires X-LAI-End-User-Id / OpenAI `user`
+#     external: true # Boot-locked: strictly forbids ApiScope.ADMIN and admin_* allowlists
+#     issuer_url: "https://login.microsoftonline.com/<ENTRA_TENANT_ID>/v2.0"
+#     jwks_url: "https://login.microsoftonline.com/<ENTRA_TENANT_ID>/discovery/v2.0/keys"
+#     audiences: ["api://<ENTRA_API_APP_ID>"]
+#     allowed_subjects: ["<SPN_ENTERPRISE_APP_OID>"]
+#     role_scopes:
+#       LAI.Tools.Exec: ["tools:exec"]
+#       LAI.Tools.Approve: ["tools:approve"]
+
+# Boot-locked edge topology (`"loopback_only"`, `"cloudflare_tunnel"`, `"reverse_proxy"`, or null)
+# When set, runtime Admin API (`PATCH /v1/system/config/limits`) cannot weaken proxy IP trust settings.
+edge_mode: "loopback_only"
 # Reverse-proxy client IP trust (enable only when traffic cannot bypass your proxy)
 trust_cloudflare_headers: false
 # Trusted proxy CIDRs for X-Forwarded-For / X-Azure-ClientIP / CF-Connecting-IP (e.g. ["127.0.0.1/32", "::1/128"])
@@ -78,12 +114,15 @@ proxy_ip_header: "x-forwarded-for"
 
 # Optional Cloudflare Access edge verification (leave false for public SPA/Desktop OIDC APIs)
 cf_access_enabled: false
+cf_access_exempt_loopback: true
 cf_access_client_id: null
 cf_access_client_secret: null
 cf_access_team_domain: null
 cf_access_aud: null
 
 # Primary model profile (Gemma 4 26B-A4B MoE with pinned HuggingFace revision & SHA-256)
+# Use "gemma4-26b-a4b" (cpu_moe_layers=8) on 16 GB local GPUs, or
+# "gemma4-26b-a4b-24gb" (cpu_moe_layers=0, 20,480 MiB VRAM + CUDA >= 12.8 gate) on 24 GB cloud GPUs (L4/A10).
 default_model_profile: "gemma4-26b-a4b"
 custom_profiles: {}
 
@@ -114,6 +153,8 @@ guardrails:
   timeout_seconds: 30.0
   violation_threshold: 0.80
   fail_open: false
+  allow_cache_max_entries: 2048
+  max_queued_evaluations: 64
   max_logged_prompt_chars: 2000
 
 # 24-hour rotating structured logs, error routing, SMTP email & webhook alerting

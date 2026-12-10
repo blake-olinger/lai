@@ -17,25 +17,25 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts._e2e_fixtures import (  # noqa: E402
+    SmokeCheckError,
+    SpnSmokeOptions,
     build_oai_payload,
     build_oversized_log,
     build_rag_fixtures,
+    run_optional_multitenant_spn_checks,
 )
 
 BASE_URL = os.environ.get("LAI_E2E_URL", "http://127.0.0.1:8400").rstrip("/")
 LLAMA_URL = os.environ.get("LAI_LLAMA_URL", "http://127.0.0.1:8081").rstrip("/")
 SHIELDGEMMA_URL = os.environ.get("LAI_SHIELDGEMMA_URL", "http://127.0.0.1:8082").rstrip("/")
-ADMIN_KEY = os.environ["LAI_E2E_ADMIN_KEY"]
-CLIENT_KEY = os.environ["LAI_E2E_CLIENT_KEY"]
+ADMIN_KEY = os.environ.get("LAI_E2E_ADMIN_KEY", "")
+CLIENT_KEY = os.environ.get("LAI_E2E_CLIENT_KEY", "")
+MODEL_NAME = os.environ.get("LAI_E2E_MODEL", "gemma4-26b-a4b").strip() or "gemma4-26b-a4b"
 EXPECTED_GPU_SUBSTRING = os.environ.get("LAI_E2E_GPU_SUBSTRING", "").strip()
 LOG_DIR = Path(os.environ.get("LAI_E2E_LOG_DIR", "data/logs"))
 _HTTP_OK, _HTTP_CREATED, _HTTP_NOT_FOUND, _HTTP_UNPROCESSABLE = 200, 201, 404, 422
 _MIN_OVERSIZED_TOKENS, _MIN_MAP_WINDOWS, _CONCURRENT_JOBS = 12_000, 2, 4
 _MIN_GUARDRAIL_EVALS = 2
-
-
-class SmokeCheckError(RuntimeError):
-    """Raised when a live E2E hardware assertion fails."""
 
 
 def _require(condition: bool, detail: str) -> None:
@@ -288,13 +288,16 @@ async def _step6_7_8_openai_concurrency_logs(c: httpx.AsyncClient, pid: str, sid
     )
     c_code = await _upload(c, c_pid, "worker_pool.py", build_rag_fixtures()[0], CLIENT_KEY)
     models = await _get(c, "/v1/models", CLIENT_KEY)
-    _require(any(m["id"] == "gemma4-26b-a4b" for m in models["data"]), repr(models))
+    _require(any(m["id"] == MODEL_NAME for m in models["data"]), repr(models))
     hdrs = {**_auth(CLIENT_KEY), "X-LAI-Project-Id": c_pid, "X-LAI-File-Ids": str(c_code["id"])}
     oai_url = f"{BASE_URL}/v1/chat/completions"
     oai_r = await c.post(
         oai_url,
         headers=hdrs,
-        json=build_oai_payload("Which parameter in worker_pool.py causes division by zero?"),
+        json=build_oai_payload(
+            "Which parameter in worker_pool.py causes division by zero?",
+            model=MODEL_NAME,
+        ),
         timeout=180.0,
     )
     _require(oai_r.status_code == _HTTP_OK and "active_workers" in oai_r.text, oai_r.text)
@@ -303,7 +306,7 @@ async def _step6_7_8_openai_concurrency_logs(c: httpx.AsyncClient, pid: str, sid
         "POST",
         oai_url,
         headers=_auth(CLIENT_KEY),
-        json=build_oai_payload("OK.", stream=True, max_tokens=32),
+        json=build_oai_payload("OK.", model=MODEL_NAME, stream=True, max_tokens=32),
     ) as sr:
         _require(sr.status_code == _HTTP_OK, f"OpenAI SSE {sr.status_code}")
         async for line in sr.aiter_lines():
@@ -331,15 +334,32 @@ async def _step6_7_8_openai_concurrency_logs(c: httpx.AsyncClient, pid: str, sid
     _out("[8] 24h Rotating JSONL Logs OK: lai.jsonl, prompts_audit.jsonl, errors.jsonl")
 
 
+async def _step9_optional_multitenant_spn(c: httpx.AsyncClient, fallback_pid: str) -> None:
+    opts = SpnSmokeOptions(
+        base_url=BASE_URL,
+        model_name=MODEL_NAME,
+        spn_token=os.environ.get("LAI_E2E_SPN_TOKEN", "").strip() or None,
+        user_a=os.environ.get("LAI_E2E_SPN_USER_A", "coworker_a").strip() or "coworker_a",
+        user_b=os.environ.get("LAI_E2E_SPN_USER_B", "coworker_b").strip() or "coworker_b",
+        second_tenant_token=os.environ.get("LAI_E2E_SECOND_TENANT_TOKEN", "").strip() or None,
+        second_tenant_end_user=os.environ.get("LAI_E2E_SECOND_TENANT_USER", "").strip() or None,
+        fallback_project_id=fallback_pid,
+    )
+    summary = await run_optional_multitenant_spn_checks(c, opts)
+    _out(f"[9] Multi-Tenant / SPN Isolation: {summary}")
+
+
 async def main() -> int:
-    """Run all 8 live hardware E2E scenarios."""
+    """Run live hardware E2E scenarios plus optional multi-tenant/SPN isolation checks."""
+    _require(bool(ADMIN_KEY and CLIENT_KEY), "Set LAI_E2E_ADMIN_KEY and LAI_E2E_CLIENT_KEY.")
     async with httpx.AsyncClient(timeout=60.0) as c:
         await _wait_for_server(c)
         pid, sid = await _step1_and_2_health_direct(c)
         await _step3_guardrails(c, pid, sid)
         await _step4_and_5_rag_and_mapreduce(c, pid, sid)
         await _step6_7_8_openai_concurrency_logs(c, pid, sid)
-    _out("ALL 8 LIVE HARDWARE E2E SCENARIOS PASSED.")
+        await _step9_optional_multitenant_spn(c, pid)
+    _out("ALL LIVE HARDWARE E2E SCENARIOS PASSED.")
     return 0
 
 

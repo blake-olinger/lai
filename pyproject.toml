@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lai"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local AI platform for multi-project chat, log and code analysis, and guarded tool execution"
 readme = "README.md"
 license = "Apache-2.0"

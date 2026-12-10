@@ -1,27 +1,55 @@
 # Deployment & Operations Guide
 
 LAI targets **Ubuntu 24.04 LTS (x86_64)** with pure `llama.cpp` GPU inference (Gemma 4 on `:8081`),
-CPU-only ShieldGemma-2B ingress/egress guardrails (`:8082`), and CPU FastEmbed ONNX retrieval.
-This guide covers all three environments:
+CPU-only ShieldGemma-2B ingress/egress guardrails (`:8082`, isolated via `CUDA_VISIBLE_DEVICES=""`),
+and CPU FastEmbed ONNX retrieval — with **zero cloud SDK dependencies**. This guide covers all
+supported topologies:
 
-1. **Dev (WSL2 Ubuntu)** — local development and identical containerized CI verification.
+1. **Dev (Docker Compose + WSL2 / Linux CUDA)** — local development (`edge_mode: "loopback_only"`).
 2. **Test (Headless Ubuntu + Cloudflare Named Tunnel)** — systemd-supervised server exposed over HTTPS.
-3. **Prod (Azure Ubuntu VM + Nginx / Application Gateway + Microsoft Entra ID)** — FHS enterprise deployment.
+3. **Prod 24 GB Dual-Cloud (GCP `g2-standard-16` L4 & Azure `Standard_NV36ads_A10_v5` A10)** —
+   multi-tenant (`oidc_tenants`), boot-locked `edge_mode`, `gemma4-26b-a4b-24gb`, Discord/SMTP
+   watchdogs, and Nginx / Azure Application Gateway alternative.
 
 ---
 
-## Runtime Prerequisites
+## Runtime Prerequisites & Startup Preflight
 
 - **OS & Architecture**: Ubuntu 24.04 LTS x86_64 (or WSL2 Ubuntu for development).
-- **NVIDIA GPU & CUDA drivers**: `lai models setup` auto-detects driver CUDA capability via
-  `nvidia-smi` and installs SHA-256-verified Linux x64 `llama.cpp` CUDA `13.5` or `12.8` binaries
-  into `bin/llama/releases/<tag>` with an atomic `bin/llama/current` symlink.
-- **Single-process server**: Always run LAI as a **single Uvicorn worker** (`lai serve`). The GPU
-  inference spooler, per-session serialization gate, and rate limiters operate in-process.
+- **NVIDIA GPU & CUDA `>= 12.8` Startup Gate**:
+  - `lai models setup` auto-detects host CUDA capability via `nvidia-smi` and installs SHA-256-verified
+    Linux x64 `llama.cpp` CUDA `13.5` or `12.8` binaries into `bin/llama/releases/<tag>` with an
+    atomic `bin/llama/current` symlink.
+  - Before `lai serve` spawns `llama-server`, startup GPU preflight validates the NVIDIA driver CUDA
+    version (`>= 12.8`) and, for profiles with `min_vram_mb > 0`, verifies total GPU VRAM via
+    `nvidia-smi`.
+  - Built-in `gemma4-26b-a4b` (`cpu_moe_layers: 8`, `min_vram_mb: 0`) targets 16 GB local dev GPUs.
+  - Built-in `gemma4-26b-a4b-24gb` (`cpu_moe_layers: 0`, `min_vram_mb: 20480`) keeps all MoE experts
+    on GPU, passes ECC-enabled 24 GB GCP NVIDIA L4 (`~23,034 MiB`) and Azure
+    `Standard_NV36ads_A10_v5` (`~23,028 MiB`), and **fails fast at startup** on fractional 4/8/12 GiB
+    Azure `NV6ads`/`NV12ads`/`NV18ads` slices or outdated CUDA drivers.
+- **Single-process server**: Always run LAI as a **single Uvicorn worker** (`lai serve`). The 3-level
+  fair GPU inference spooler, per-session serialization gate, and two-tier rate limiters operate
+  in-process.
 - **NTP time synchronization**: Keep the host clock synced via `systemd-timesyncd` or `chrony`
-  (LAI enforces `oidc_leeway_seconds`, default `30.0s`, on JWT `exp`/`nbf` claims).
+  (LAI enforces `leeway_seconds`, default `30.0s`, on JWT `exp`/`nbf` claims).
 - **Private storage permissions**: `lai init`, SQLite, and the local blob store enforce POSIX
   `0700` on `data/`, `blobs/`, `lancedb/`, and `backups/`, and `0600` on `config.yaml` and `lai.db`.
+
+---
+
+## Boot-Locked `edge_mode` Invariants
+
+Set `edge_mode` in `/etc/lai/config.yaml` to lock the network ingress topology at boot. When
+`edge_mode` is set, runtime Admin API (`PATCH /v1/system/config/limits`), scoped reloads, and
+tampered SQLite `runtime_settings` rows **cannot** mutate `edge_mode`, `trust_cloudflare_headers`,
+`trusted_proxy_cidrs`, or `proxy_ip_header` (attempts return `422` and emit `SECURITY_ALERT`):
+
+| `edge_mode` | Required `host` | Required Proxy Settings | Typical Deployment |
+| --- | --- | --- | --- |
+| `"loopback_only"` | `127.0.0.1`, `::1`, or `localhost` | `trust_cloudflare_headers: false`, `trusted_proxy_cidrs: []`, `cf_access_enabled: false` | Local dev (`lai init` default) |
+| `"cloudflare_tunnel"` | `"127.0.0.1"` | `trust_cloudflare_headers: true`, `trusted_proxy_cidrs: []`, `proxy_ip_header: "cf-connecting-ip"` | GCP L4, Azure A10, or Ubuntu test host behind `cloudflared` |
+| `"reverse_proxy"` | `"127.0.0.1"` | `trust_cloudflare_headers: false`, non-empty `trusted_proxy_cidrs` | Nginx and/or Azure Application Gateway |
 
 ---
 
@@ -56,7 +84,13 @@ uv run lai serve --config config/config.yaml
 
 # Opt-in live hardware tests and end-to-end smoke checks
 uv run poe test-hardware
-uv run poe e2e-smoke
+LAI_E2E_ADMIN_KEY="lai_sk_..." LAI_E2E_CLIENT_KEY="lai_sk_..." uv run poe e2e-smoke
+
+# Optional multi-tenant + M2M SPN isolation smoke checks (step 9):
+#   LAI_E2E_MODEL=gemma4-26b-a4b-24gb
+#   LAI_E2E_SPN_TOKEN=<entra-spn-access-token>
+#   LAI_E2E_SPN_USER_A=coworker_a LAI_E2E_SPN_USER_B=coworker_b
+#   LAI_E2E_SECOND_TENANT_TOKEN=<second-tenant-jwt>
 ```
 
 ---
@@ -72,19 +106,6 @@ sudo cp deploy/cloudflare/config.test.example.yaml /etc/lai/config.yaml
 sudo chown root:lai /etc/lai/config.yaml
 sudo chmod 0640 /etc/lai/config.yaml
 ```
-
-### Google Cloud OIDC Setup (Test Host)
-
-LAI verifies Google RS256/ES256 ID tokens directly against Google's JWKS endpoint
-(`https://www.googleapis.com/oauth2/v3/certs`) without storing any OAuth client secret:
-
-1. In [Google Cloud Console](https://console.cloud.google.com/), configure **Google Auth Platform**
-   with scopes `openid`, `email`, and `profile`.
-2. Create an OAuth 2.0 **Web application** Client ID (for browser SPAs) and/or **Desktop app**
-   Client ID (for native clients using Authorization Code + PKCE).
-3. Populate `oidc_audiences`, `oidc_allowed_emails` or corporate `oidc_allowed_domains`, and
-   `oidc_admin_emails` in `/etc/lai/config.yaml` (consumer domains like `gmail.com` are rejected in
-   `oidc_allowed_domains`; list explicit addresses in `oidc_allowed_emails`).
 
 ### Cloudflare Named Tunnel Setup
 
@@ -119,90 +140,92 @@ cloudflared tunnel route dns lai-test ai-test.example.com
 
 Key Cloudflare settings in `/etc/lai/config.yaml`:
 
-- `trust_cloudflare_headers: true` and `trusted_proxy_cidrs: ["127.0.0.1/32", "::1/128"]` (only
-  when `cloudflared` forwards exclusively over loopback).
+- `edge_mode: "cloudflare_tunnel"`, `trust_cloudflare_headers: true`, `trusted_proxy_cidrs: []`, and
+  `proxy_ip_header: "cf-connecting-ip"` (honored only when `cloudflared` forwards over loopback).
 - `cf_access_enabled: false` for public SPA/desktop OIDC clients (so Cloudflare Access redirects do
   not intercept CORS preflights), or `true` with `cf_access_team_domain` + `cf_access_aud` for Zero
-  Trust Access.
-- `max_upload_bytes: 104857600` (matches Cloudflare Free/Pro 100 MB body cap). LAI's SSE keepalives
+  Trust Access. With `cf_access_exempt_loopback: true` (default), direct local admin calls over
+  `127.0.0.1` without `cf-*`/`cdn-loop` headers remain exempt while tunnel traffic is verified
+  (`Cf-Access-Jwt-Assertion` is checked before `CF-Access-Client-Id` whenever JWT mode is configured).
+- `max_upload_bytes: 104857600` (matches Cloudflare Free/Pro 100 MiB body cap). SSE keepalives
   (`keepalive_interval_seconds: 10.0`) and JSON heartbeats (`json_keepalive_threshold_seconds: 20.0`)
   prevent Cloudflare `HTTP 524` idle timeouts.
 
 ---
 
-## 3. Prod Environment (Azure Ubuntu VM + Nginx / Application Gateway + Entra ID)
+## 3. Prod 24 GB Dual-Cloud Deployment (GCP L4 & Azure `Standard_NV36ads_A10_v5`)
 
-Provision an Azure GPU VM (Ubuntu 24.04 LTS with NVIDIA CUDA drivers) using the FHS installer and
-Azure production overlay:
+Both clouds run the exact same Ubuntu 24.04 + FHS systemd stack and `gemma4-26b-a4b-24gb` profile —
+only the YAML overlay differs:
+
+- **GCP (`g2-standard-16`, NVIDIA L4 24 GB + Cloudflare Named Tunnel)**:
+  ```bash
+  sudo bash deploy/systemd/install-ubuntu.sh --version <RELEASE_VERSION>
+  sudo cp deploy/gcp/config.gcp-24gb.example.yaml /etc/lai/config.yaml
+  ```
+- **Azure (`Standard_NV36ads_A10_v5`, NVIDIA A10 24 GB — Cloudflare Tunnel primary or Nginx/AppGW alternative)**:
+  ```bash
+  sudo bash deploy/systemd/install-ubuntu.sh --version <RELEASE_VERSION>
+  sudo cp deploy/azure/config.azure-24gb.example.yaml /etc/lai/config.yaml
+  # Optional legacy single-tenant Entra + Nginx overlay:
+  # sudo cp deploy/azure/config.azure-prod.example.yaml /etc/lai/config.yaml
+  ```
+
+Lock config permissions and store secrets strictly in `/etc/lai/lai.env` (`0640`, `root:lai`):
 
 ```bash
-sudo bash deploy/systemd/install-ubuntu.sh --version <RELEASE_VERSION>
-sudo cp deploy/azure/config.azure-prod.example.yaml /etc/lai/config.yaml
-sudo cp deploy/azure/nginx-lai.conf.example /etc/nginx/sites-available/lai.conf
-sudo ln -sf /etc/nginx/sites-available/lai.conf /etc/nginx/sites-enabled/lai.conf
 sudo chown root:lai /etc/lai/config.yaml
 sudo chmod 0640 /etc/lai/config.yaml
-```
-
-Store all secrets exclusively in `/etc/lai/lai.env` (`0640`, `root:lai`):
-
-```bash
 sudo install -m 0640 -o root -g lai /dev/null /etc/lai/lai.env
 cat <<'EOF' | sudo tee /etc/lai/lai.env >/dev/null
-LAI_LOGGING__ALERT_SMTP__PASSWORD=<smtp-password>
-LAI_LOGGING__ALERT_WEBHOOK_URL=<optional-webhook-url>
+LAI_LOGGING__ALERT_WEBHOOK_URL=https://discord.com/api/webhooks/<WEBHOOK_ID>/<WEBHOOK_TOKEN>
+LAI_LOGGING__ALERT_SMTP__PASSWORD=<smtp-app-password>
 EOF
 ```
 
-### Microsoft Entra ID (Azure AD) v2.0 OIDC Configuration
+### Multi-Issuer OIDC Tenants (`allowed_oidc_issuers` + `oidc_tenants`)
 
-1. Register an API application in **Microsoft Entra ID → App registrations** and note the
-   **Directory (tenant) ID** and **Application (client) ID**.
-2. Expose an API scope for your web/desktop clients, configure v2.0 access tokens
-   (`requestedAccessTokenVersion: 2`), and define an App Role (e.g. `LAI.Admin`) for administrators.
-3. Configure `/etc/lai/config.yaml`:
+LAI natively supports `1..N` simultaneous OIDC tenants with shared per-JWKS caches, automatic RFC
+4122 GUID normalization (`aud`, `azp`, `appid`, `oid`, `api://<guid>`), and boot-locked issuer
+pinning:
 
-```yaml
-auth_providers:
-  - "api_key"
-  - "oidc"
+- **Recommended best practice**: Configure **separate** `mode: "user"` (human interactive login) and
+  `mode: "spn"` (backend-for-frontend M2M `client_credentials`) tenant entries instead of sharing a
+  single tenant.
+- **Google OIDC preset**: Set `preset: "google"` on a tenant to automatically populate
+  `issuer_url: "https://accounts.google.com"` and
+  `jwks_url: "https://www.googleapis.com/oauth2/v3/certs"`.
+- **Microsoft Entra ID v2.0 SPN tenants**:
+  - Set `mode: "spn"`, `external: true`, `audiences: ["api://<LAI_API_APP_ID>"]`, and
+    `allowed_subjects: ["<ENTERPRISE_APP_OID>"]` (optionally plus `allowed_client_ids`).
+  - `external: true` is **boot-locked**: it strictly forbids `ApiScope.ADMIN` (in `default_scopes`
+    or `role_scopes`) and forbids `admin_emails`/`admin_roles`/`admin_subjects`. Attempting to flip
+    `external: true -> false` at runtime (including via delete + re-PUT) fails closed with `422` and
+    emits `SECURITY_ALERT`.
+  - Use `role_scopes` (e.g., `LAI.Tools.Exec: ["tools:exec"]`, `LAI.Tools.Approve: ["tools:approve"]`)
+    to grant non-admin tool scopes from Entra App Roles.
+  - Every non-exempt request from an SPN must pass an opaque `X-LAI-End-User-Id` header (or OpenAI
+    `"user"` body field on `POST /v1/chat/completions`), matching `^[A-Za-z0-9._-]{1,128}$` without
+    `..` or PII delimiters (`:`/`@`/`/`). Missing/invalid values return `422`
+    (`missing_end_user_id` / `invalid_end_user_id`); conflicting header vs. OpenAI `"user"` returns
+    `422` (`end_user_id_mismatch`). Only `GET /v1/models`, `GET /v1/health`, and `ADMIN`-scoped
+    control-plane routes (`/v1/system/*`, `/v1/client-apps`) are exempt.
+- **Provider-agnostic `mode: "hybrid"` classification**: If you must combine human and M2M callers
+  in one tenant, LAI classifies a token as `is_spn = True` iff `claims.get("idtyp") == "app"` OR the
+  normalized `oid`/`sub` matches `allowed_subjects` (taking precedence over `allowed_emails`/
+  `allowed_domains`), exempting app tokens from B2B guest rejection and enforcing
+  `X-LAI-End-User-Id`.
+- **Ambiguity protection**: If a JWT satisfies more than one enabled tenant, LAI fails closed with
+  `401` (`oidc_ambiguous_tenant_match`).
 
-oidc_enabled: true
-oidc_issuer_url: "https://login.microsoftonline.com/<TENANT_ID>/v2.0"
-oidc_jwks_url: "https://login.microsoftonline.com/<TENANT_ID>/discovery/v2.0/keys"
-oidc_audiences:
-  - "<ENTRA_API_APP_CLIENT_ID>"
-oidc_allowed_client_ids:
-  - "<WEB_SPA_CLIENT_ID>"
-  - "<DESKTOP_APP_CLIENT_ID>"
-oidc_identity_claims:
-  - "email"
-  - "preferred_username"
-  - "upn"
-# Entra ID v2 tokens frequently omit `email_verified`; use `oidc_admin_roles` or
-# `oidc_admin_subjects` for admin elevation (unverified email never grants ADMIN).
-oidc_require_email_verified: false
-oidc_allow_guest_users: false
-oidc_allowed_domains:
-  - "corp.example.com"
-oidc_admin_roles:
-  - "LAI.Admin"
-oidc_admin_subjects: []
-oidc_admin_emails: []
-```
+### Reverse Proxy Alternative (`edge_mode: "reverse_proxy"`, Nginx / Azure App Gateway)
 
-LAI binds principal identity to `oidc:<normalized_issuer>:<oid_or_sub>` (stable across SPA and
-Desktop client apps via Entra `oid`), verifies token `aud` against `oidc_audiences` and OAuth
-caller `azp`/`appid` against `oidc_allowed_client_ids`, rejects Entra B2B guests unless
-`oidc_allow_guest_users: true`, and requires `oidc_admin_roles`, `oidc_admin_subjects`, or a
-verified email (`email_verified=true` / `xms_edov=true`) for `ApiScope.ADMIN`.
-
-### Reverse Proxy Client IP Trust (`trusted_proxy_cidrs` & `proxy_ip_header`)
-
-Configure reverse-proxy trust explicitly so per-IP rate limiting tracks real clients without
-allowing header spoofing:
+When deploying behind Nginx and/or Azure Application Gateway instead of Cloudflare Named Tunnel,
+install `deploy/azure/nginx-lai.conf.example` and configure:
 
 ```yaml
+edge_mode: "reverse_proxy"
+max_upload_bytes: 262144000
 trust_cloudflare_headers: false
 trusted_proxy_cidrs:
   - "127.0.0.1/32"
@@ -212,167 +235,191 @@ proxy_ip_header: "x-forwarded-for" # or "x-azure-clientip" when fronted directly
 ```
 
 - When `proxy_ip_header: "x-forwarded-for"`, LAI walks the hop chain from **right to left** and
-  selects the rightmost IP not inside `trusted_proxy_cidrs` (defeating forged left-side headers and
-  failing closed to the socket peer IP on malformed entries).
-- Ensure `deploy/azure/nginx-lai.conf.example` keeps `proxy_buffering off;` and `X-Accel-Buffering: no`
-  so SSE streams flush immediately.
+  selects the rightmost IP not inside `trusted_proxy_cidrs`.
+- Keep `proxy_buffering off;` and `X-Accel-Buffering: no` in Nginx so SSE streams flush immediately.
 
-Initialize storage, download verified models/binaries, and enable services:
+Initialize storage, download verified models/binaries, and start services:
 
 ```bash
 sudo -u lai /opt/lai/current/.venv/bin/lai init --config /etc/lai/config.yaml
 sudo -u lai /opt/lai/current/.venv/bin/lai models setup --config /etc/lai/config.yaml
-sudo nginx -t && sudo systemctl reload nginx
 sudo systemctl enable --now lai.service
 ```
 
 ---
 
-## Model Supply-Chain Integrity & Guardrail Hardening
+## Two-Tier Quotas, 3-Level Fair Scheduling & Guardrail Performance
 
-- **Boot-Only Model Allowlist (`model_integrity`)**:
-  - `strict_allowlist: true` (default) keeps built-in pinned Gemma 4 and ShieldGemma-2B profiles
-    working out of the box while rejecting any `custom_profiles` entry lacking a pinned `sha256`,
-    not listed in `approved_model_sha256s`, or referencing an `hf_repo` outside `allowed_hf_repos`
-    (when non-empty).
-  - `verify_sha256_on_startup: true` (default) verifies both the primary GGUF and ShieldGemma GGUF
-    with streaming 1 MiB constant-time SHA-256 comparison before spawning `llama-server`, logging a
-    `SECURITY_ALERT` and refusing to start on any tamper or corruption.
-  - `llama.cpp` release tarballs are verified against pinned digests in `src/lai/inference/manifest.py`
-    with Tar-Slip and symlink-escape protection.
-- **Bidirectional Boot-Locked Guardrails**:
-  - Ingress scans `POST /v1/sessions` `system_prompt`, per-turn `system_prompt`, prior turns, and
-    user prompts (`direction=ingress`); client tool outputs are scanned as `direction=tool_output`.
-  - Egress (`output_mode: "buffered"` default) buffers thinking and content deltas, evaluates them
-    with ShieldGemma-2B `n_probs` calibration before streaming or persisting, and emits
-    `X-LAI-Guardrail-Direction: egress` on refusal.
-  - `allow_runtime_disable: false` and `max_violation_threshold: 0.95` are **boot-only locks**:
-    neither `PATCH /v1/system/config/guardrails`, scoped reloads, nor tampered SQLite rows can
-    disable guardrails, enable `fail_open`, set `output_mode: "off"`, or raise `violation_threshold`
-    above `max_violation_threshold` (attempts return `422` and emit `AlertCategory.SECURITY_ALERT`).
+- **Two-Tier Quotas & Rate Limits**:
+  - Defaults: per-user (`10` projects, `1 GiB` storage, `4` queued jobs, `120` RPM) and per-tenant
+    (`200` projects, `10 GiB` storage, `32` queued jobs, `1200` RPM), plus pre-auth `ip_rate_limit_rpm`
+    (`2400` in 24 GB cloud overlays for BFF/NAT bursts).
+  - Individual `oidc_tenants[].quotas` blocks override defaults for that tenant.
+  - Project creation and file uploads enforce both tiers atomically inside serialized SQLite write
+    transactions (rolling back written blobs on `413` quota rejections without emitting false
+    `STORAGE_FAILURE` alerts).
+  - Two-tier rate limiting uses check-before-consume across user and tenant buckets so a single
+    noisy user hitting `429` does not drain the shared tenant bucket.
+- **3-Level Fair GPU Scheduling & Pre-Header Admission**:
+  - `FairPriorityQueue` schedules across `tenant_id -> principal_id -> session_id` round-robin rings
+    so a busy tenant cannot starve another tenant and a busy user cannot starve coworkers.
+  - Streaming and JSON inference routes probe queue capacity **before** committing HTTP response
+    headers, returning clean `503 Service Unavailable` + `Retry-After: 5` under saturation.
+- **Model Integrity & Bidirectional Buffered Guardrails**:
+  - `model_integrity.strict_allowlist: true` and `verify_sha256_on_startup: true` verify both GGUFs
+    with constant-time SHA-256 before spawning subprocesses.
+  - `ShieldGemmaSupervisor` spawns `:8082` with `CUDA_VISIBLE_DEVICES=""` so it never allocates GPU
+    VRAM, uses a persistent pooled `httpx.AsyncClient`, gates requests with a bounded concurrency
+    queue (`max_queued_evaluations: 64`), and caches `ALLOW` decisions in an LRU cache
+    (`allow_cache_max_entries: 2048`, invalidated immediately on policy reconfiguration).
+  - On fail-closed guardrail timeout (`guardrail_backend_unavailable`), buffered egress emits a safe
+    refusal without persisting a refusal turn into session history.
+  - Both OpenAI non-streaming responses and final SSE chunks attach structured `lai_guardrail`
+    metadata (`{"blocked": true, "policy": "...", "direction": "ingress|egress"}`) alongside
+    `X-LAI-Guardrail-*` headers.
+  - `allow_runtime_disable: false` and `max_violation_threshold: 0.95` are boot-locked across live
+    PATCH, scoped reloads, and startup SQLite merge.
 
 ---
 
-## Atomic Self-Upgrades & Rollback (`lai upgrade`)
+## Subprocess Crash Watchdogs, Alerting & SQLite v2 Self-Upgrades
 
-LAI supports verified, zero-guesswork wheel slot upgrades under `/opt/lai/releases/v<version>` with
-an atomic `/opt/lai/current` symlink swap, WAL-safe online SQLite backup (`PRAGMA integrity_check`
-+ POSIX `uid`/`gid` preservation), systemd restart, health verification, and automatic rollback.
+### Automatic Subprocess Crash Recovery (`:8081` & `:8082`)
+
+Both `LlamaCppSupervisor` (`:8081`) and `ShieldGemmaSupervisor` (`:8082`) run asyncio process
+watchdogs with bounded exponential backoff (`max_restarts: 5` within a `300s` sliding window,
+`1s -> 30s` delay). Unexpected post-ready exits emit `AlertCategory.SUBPROCESS_CRASH` alerts
+(escalating to `CRITICAL` if the restart budget is exhausted), routed simultaneously to:
+
+- **Discord / Slack Webhook**: Set `LAI_LOGGING__ALERT_WEBHOOK_URL` in `/etc/lai/lai.env`.
+  `WebhookAlertSink` posts JSON containing both `"content"` (Discord) and `"text"` (Slack) plus the
+  structured `"event"` payload.
+- **Outbound Port-587 STARTTLS SMTP**: Configure `logging.alert_smtp` (`port: 587`,
+  `tls_mode: "starttls"`) and set `LAI_LOGGING__ALERT_SMTP__PASSWORD` in `/etc/lai/lai.env`. When
+  `to_addresses` is empty and `use_admin_emails_fallback: true`, LAI falls back to non-external
+  tenants' `admin_emails` (and legacy `oidc_admin_emails`).
+
+Verify delivery end-to-end:
 
 ```bash
-# Check GitHub Releases for a newer verified wheel (reads SHA256SUMS.txt)
-sudo /opt/lai/current/.venv/bin/lai upgrade check --config /etc/lai/config.yaml
+curl -fsS -X POST https://ai.operator.example.com/v1/system/alerting/test \
+  -H "Authorization: Bearer ${LAI_ADMIN_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{"message":"Pre-flight Discord + SMTP verification"}'
+```
 
-# Dry-run or apply latest verified release (optionally refreshing pinned llama.cpp binaries)
+### SQLite Schema `v2`, WAL Read Isolation & `lai upgrade` Rollback
+
+- **SQLite `v1 -> v2` Migration**: Upgrading from `v0.2.0` to `v0.3.0` idempotently migrates
+  `projects`, `client_apps` (tenant-scoped active uniqueness + GUID normalization), and
+  `usage_principal_hourly` (`tenant_id` composite primary key) inside a single serialized write
+  transaction.
+- **WAL Read-Connection Isolation**: On-disk SQLite databases open a dedicated `_read_conn` with
+  `PRAGMA query_only=ON` after WAL initialization so concurrent reads never see uncommitted writes.
+- **Safe Atomic Upgrades & Rollback**:
+  - `lai upgrade apply` snapshots the live SQLite DB via `sqlite3.Connection.backup()` **before**
+    activating `/opt/lai/current` and restarting `lai.service`.
+  - If `v0.3.0` fails post-upgrade health checks, automatic rollback stops `lai.service`, verifies
+    the pre-upgrade `v1` snapshot with `PRAGMA integrity_check`, atomically restores `lai.db`
+    (cleaning stale `-wal`/`-shm` sidecars), and reactivates the previous release slot.
+  - **Downgrade warning**: Never manually downgrade binaries from `v0.3.0` back to `v0.2.0` without
+    restoring the pre-upgrade `v1` SQLite backup — `v0.2.0` fails closed with
+    `schema_version_unsupported` (`db_version=2 > supported_version=1`) to prevent data corruption.
+
+```bash
+# Check and apply latest SHA-256-verified release from GitHub Releases
+sudo /opt/lai/current/.venv/bin/lai upgrade check --config /etc/lai/config.yaml
 sudo /opt/lai/current/.venv/bin/lai upgrade apply --config /etc/lai/config.yaml --dry-run
 sudo /opt/lai/current/.venv/bin/lai upgrade apply --config /etc/lai/config.yaml --with-binaries
 
 # CI/CD air-gapped push deploy from a staged local wheel + locked hashed requirements
 sudo /opt/lai/current/.venv/bin/lai upgrade apply \
   --config /etc/lai/config.yaml \
-  --wheel /tmp/lai-0.2.0-py3-none-any.whl \
+  --wheel /tmp/lai-0.3.0-py3-none-any.whl \
   --sha256 "<64-hex-wheel-sha256>" \
   --requirements /tmp/requirements-lock.txt \
   --requirements-sha256 "<64-hex-requirements-sha256>"
 
-# Roll back immediately to the previous slot (and optionally restore a pre-upgrade DB backup)
+# Roll back immediately to the previous slot + pre-upgrade v1 database snapshot
 sudo /opt/lai/current/.venv/bin/lai upgrade rollback \
   --config /etc/lai/config.yaml \
-  --backup /var/lib/lai/backups/lai-pre-v0.2.0-<timestamp>.db
+  --backup /var/lib/lai/backups/lai-pre-v0.3.0-<timestamp>.db
 ```
 
-### Opt-In Scheduled Upgrades (`lai-upgrade.timer`)
+### Opt-In Scheduled Upgrades (`lai-upgrade.timer`) & Dependency Automation
 
 `deploy/systemd/lai-upgrade.service` runs `lai upgrade apply --config /etc/lai/config.yaml --if-enabled`,
-which merges any persisted runtime overrides from SQLite before evaluating `updates.enabled` and
-routes upgrade/checksum/health failures through `AlertManager` (SMTP/webhook/file alerts):
-
-```bash
-# Enable weekly scheduled checks (remains a safe no-op while updates.enabled is false)
-sudo systemctl enable --now lai-upgrade.timer
-```
-
-### Dependency Automation (Renovate)
-
-[`renovate.json`](../renovate.json) keeps Python dependencies, `.github/tools/pip-audit`,
-`docker/ci.Dockerfile` (Ubuntu, `uv`, and `gitleaks` digests), GitHub Actions (workflows and
-composite actions), Scalar CDN, `ggml-org/llama.cpp`, and `deploy/systemd/install-ubuntu.sh` `uv`
-fresh with a mandatory **7-day release cooldown** (`minimumReleaseAge: "7 days"`). Checksum-coupled
-custom pins disable automerge so operators review SHA-256 digests explicitly.
+merging persisted runtime overrides before checking `updates.enabled` and routing failures to
+`AlertManager`. [`renovate.json`](../renovate.json) keeps Python dependencies, `docker/ci.Dockerfile`,
+GitHub Actions, Scalar CDN, `ggml-org/llama.cpp`, and `install-ubuntu.sh` `uv` fresh with a 7-day
+release cooldown (`minimumReleaseAge: "7 days"`).
 
 ---
 
-## Operational Alerting, Analytics & Live Configuration Hot-Swapping
-
-### Outbound SMTP & Webhook Alerts
-
-Configure `logging.alert_smtp` in `/etc/lai/config.yaml` and supply `LAI_LOGGING__ALERT_SMTP__PASSWORD`
-via `/etc/lai/lai.env`. Verify end-to-end delivery with:
-
-```bash
-curl -fsS -X POST https://ai.corp.example.com/v1/system/alerting/test \
-  -H "Authorization: Bearer ${LAI_ADMIN_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{"message":"Pre-flight SMTP verification"}'
-```
+## Tenant Analytics & Zero-Restart Isolated Configuration Hot-Swapping
 
 ### Usage & Guardrail Efficacy Analytics
 
-`GET /v1/system/analytics?window_hours=24` returns privacy-preserving hourly rollups for endpoints,
-opaque principals/client apps, tokens, and **guardrail efficacy** (`guardrails.total_evaluations`,
-`total_blocked`, `block_rate`, `fail_closed_count`, `by_direction` across `ingress`/`egress`/`tool_output`,
-and `top_policies`).
+- `GET /v1/system/analytics?window_hours=24` returns privacy-preserving hourly rollups for
+  endpoints, principals/client apps, **per-tenant breakdowns (`unique_tenants`, `tenants[]`)**,
+  tokens, and guardrail efficacy (`guardrails.total_evaluations`, `total_blocked`, `block_rate`,
+  `fail_closed_count`, `by_direction`, `top_policies`). Post-header SSE/JSON errors are accurately
+  counted as errors in analytics and structured logs.
+- Pass optional `?tenant_id=<slug>` to filter `GET /v1/system/analytics`, `GET /v1/client-apps`, or
+  admin `GET /v1/projects` to a single tenant.
 
-### Zero-Restart Isolated Configuration Hot-Swapping
+### Zero-Restart Hot-Swap Endpoints
 
-| Subsystem | Admin Endpoints | Live Editable Settings |
+| Subsystem | Admin Endpoints | Live Editable Settings & Boot Locks |
 | --- | --- | --- |
-| **Alerting** | `GET` / `PATCH /v1/system/alerting`, `POST /v1/system/alerting/test` | SMTP host/port/TLS/recipients/filters, webhook toggle/filters, cooldown, `alert_on_errors`, `alert_on_timeouts` |
-| **Analytics** | `GET /v1/system/analytics`, `GET` / `PATCH /v1/system/analytics/config` | `enabled`, `retention_days` (prunes expired buckets immediately) |
-| **OIDC / Auth** | `GET` / `PATCH /v1/system/config/oidc` | `oidc_audiences`, `oidc_allowed_client_ids`, `oidc_allowed_emails`, `oidc_allowed_domains`, `oidc_admin_emails`, `oidc_admin_roles`, `oidc_admin_subjects`, `oidc_allow_guest_users`, `oidc_default_scopes`, `oidc_require_email_verified`, `oidc_identity_claims`, `oidc_leeway_seconds` |
-| **CORS** | `GET` / `PATCH /v1/system/config/cors` | `cors_allowed_origins`, `cors_extra_allow_headers` |
-| **Limits & Proxy** | `GET` / `PATCH /v1/system/config/limits` | `rate_limit_rpm`, `ip_rate_limit_rpm`, quotas, queue bounds, `max_upload_bytes`, keepalives, `trust_cloudflare_headers`, `trusted_proxy_cidrs`, `proxy_ip_header`, `log_level` |
-| **Guardrails Policy** | `GET` / `PATCH /v1/system/config/guardrails` | `enabled`, `block_mode`, `output_mode`, `refusal_text`, `violation_threshold`, `fail_open`, `timeout_seconds` (enforcing boot locks!) |
+| **Alerting** | `GET` / `PATCH /v1/system/alerting`, `POST /v1/system/alerting/test` | SMTP host/port/TLS/recipients/filters, webhook toggle/filters, cooldown, `alert_on_errors`, `alert_on_timeouts` (secrets stay YAML/env-only) |
+| **Analytics** | `GET /v1/system/analytics[?tenant_id=...]`, `GET` / `PATCH /v1/system/analytics/config` | `enabled`, `retention_days` (prunes expired buckets immediately) |
+| **OIDC / Tenants** | `GET` / `PATCH /v1/system/config/oidc`, `PUT` / `DELETE /v1/system/config/oidc/tenants/{tenant_id}` | Full-list `oidc_tenants` atomic replacement, surgical single-tenant upsert/suspend (`enabled: false`)/delete (`<50ms` hot-swap preserving unchanged JWKS caches), plus legacy scalar fields. **Boot-locked**: `allowed_oidc_issuers`, `allowed_oidc_jwks_urls` / canonical JWKS map, and `external: true` cannot be weakened at runtime. |
+| **CORS** | `GET` / `PATCH /v1/system/config/cors` | `cors_allowed_origins`, `cors_extra_allow_headers` (`X-LAI-End-User-Id` allowed and `X-LAI-Guardrail-Direction` exposed by default) |
+| **Limits & Proxy** | `GET` / `PATCH /v1/system/config/limits` | Per-user and per-tenant quotas/RPM (`rate_limit_rpm`, `tenant_rate_limit_rpm`, `max_projects_per_tenant`, `max_storage_bytes_per_tenant`, `max_queued_jobs_per_tenant`), `ip_rate_limit_rpm`, `max_upload_bytes`, keepalives, `log_level`, and read-only `edge_mode`. **Boot-locked**: proxy trust fields cannot mutate when `edge_mode` is set. |
+| **Guardrails Policy** | `GET` / `PATCH /v1/system/config/guardrails` | `enabled`, `block_mode`, `output_mode`, `refusal_text`, `violation_threshold`, `fail_open`, `timeout_seconds` (**boot-locked** by `allow_runtime_disable: false` and `max_violation_threshold`) |
 | **Updates Policy** | `GET` / `PATCH /v1/system/config/updates` | `enabled`, `keep_releases`, `auto_rollback`, `allow_prerelease`, `health_timeout_seconds`, `health_poll_interval_seconds` |
 
-Reload specific sections from YAML/env (clearing only their SQLite overrides):
+Reload specific sections from YAML/env (clearing only their SQLite overrides, while still enforcing
+all boot locks):
 
 ```bash
-curl -fsS -X POST https://ai.corp.example.com/v1/system/config/reload \
+curl -fsS -X POST https://ai.operator.example.com/v1/system/config/reload \
   -H "Authorization: Bearer ${LAI_ADMIN_KEY}" \
   -H "Content-Type: application/json" \
-  -d '{"sections":["alerting","cors","updates"]}'
+  -d '{"sections":["oidc","limits","alerting"]}'
 ```
 
 ---
 
 ## Production Security Checklist & Post-Deployment Verification
 
-- [ ] `host: "127.0.0.1"` (never bind `0.0.0.0` directly behind Nginx or Cloudflare Tunnel)
+- [ ] `host: "127.0.0.1"` and boot-locked `edge_mode` (`"cloudflare_tunnel"` or `"reverse_proxy"`)
+- [ ] `default_model_profile: "gemma4-26b-a4b-24gb"` verified against 24 GB L4/A10 + CUDA `>= 12.8`
 - [ ] `model_integrity.strict_allowlist: true` and `model_integrity.verify_sha256_on_startup: true`
 - [ ] `guardrails.enabled: true`, `guardrails.output_mode: "buffered"`, `guardrails.fail_open: false`,
   `guardrails.allow_runtime_disable: false`
-- [ ] `oidc_enabled: true` with explicit `oidc_audiences` and corporate `oidc_allowed_domains` / `oidc_allowed_emails`
+- [ ] `allowed_oidc_issuers` pinned and `oidc_tenants` configured with separate `mode: "user"` and
+  `external: true` `mode: "spn"` entries
 - [ ] `cors_allowed_origins` lists only exact production `https://` origins
-- [ ] `trusted_proxy_cidrs` and `proxy_ip_header` (or `trust_cloudflare_headers`) match your exact proxy hops
 - [ ] Secrets stored strictly in `/etc/lai/lai.env` (`chmod 0640`, `root:lai`), never committed to YAML
-- [ ] Outbound SMTP/webhook alerts verified via `POST /v1/system/alerting/test`
+- [ ] Discord webhook and/or port-587 STARTTLS SMTP alerts verified via `POST /v1/system/alerting/test`
 
 ```bash
 # 1. Public liveness probe & runtime docs disabled (expect 200, then 404)
-curl -i https://ai.corp.example.com/v1/health
-curl -i https://ai.corp.example.com/docs
+curl -i https://ai.operator.example.com/v1/health
+curl -i https://ai.operator.example.com/docs
 
-# 2. Verify CORS preflight and unauthenticated rejection (expect 200, then 401)
-curl -i -X OPTIONS https://ai.corp.example.com/v1/projects \
-  -H "Origin: https://app.corp.example.com" \
+# 2. Verify CORS preflight (including X-LAI-End-User-Id) and unauthenticated rejection (200, then 401)
+curl -i -X OPTIONS https://ai.operator.example.com/v1/projects \
+  -H "Origin: https://ai.operator.example.com" \
   -H "Access-Control-Request-Method: POST" \
-  -H "Access-Control-Request-Headers: Authorization, Content-Type"
-curl -i https://ai.corp.example.com/v1/projects
+  -H "Access-Control-Request-Headers: Authorization, Content-Type, X-LAI-End-User-Id"
+curl -i https://ai.operator.example.com/v1/projects
 
-# 3. Verify GPU, llama-server, ShieldGemma, alerting, and guardrail analytics
-curl -fsS https://ai.corp.example.com/v1/system/status \
+# 3. Verify GPU, llama-server, ShieldGemma, and tenant-level analytics
+curl -fsS https://ai.operator.example.com/v1/system/status \
   -H "Authorization: Bearer ${LAI_ADMIN_KEY}"
-curl -fsS "https://ai.corp.example.com/v1/system/analytics?window_hours=1" \
+curl -fsS "https://ai.operator.example.com/v1/system/analytics?window_hours=1" \
   -H "Authorization: Bearer ${LAI_ADMIN_KEY}"
 ```
