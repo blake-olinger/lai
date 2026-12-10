@@ -5,9 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import io
 import logging
-import subprocess
 import sys
 from typing import TYPE_CHECKING
 
@@ -23,7 +21,7 @@ from lai.domain.inference import (
     InferenceRequest,
     ModelProfile,
 )
-from lai.domain.observability import AlertCategory, LoggingConfig
+from lai.domain.observability import AlertCategory, AlertSeverity, LoggingConfig
 from lai.inference import (
     LlamaCppProvider,
     LlamaCppSupervisor,
@@ -226,31 +224,51 @@ async def test_llamacpp_provider_cancellation_and_close_abort_upstream() -> None
         assert stream_two.closed is True
 
 
+class _FakeStdout:
+    """Minimal asyncio StreamReader double returning buffered lines then EOF."""
+
+    def __init__(self, data: bytes) -> None:
+        self._lines = data.splitlines(keepends=True)
+        self._idx = 0
+
+    async def readline(self) -> bytes:
+        if self._idx >= len(self._lines):
+            return b""
+        line = self._lines[self._idx]
+        self._idx += 1
+        return line
+
+
 class _FakeProcess:
-    """Minimal Popen double simulating llama-server lifecycle and crashes."""
+    """Minimal asyncio.subprocess.Process double backed by asyncio.Event."""
 
-    def __init__(self, output_bytes: bytes = b"server ready\n") -> None:
-        self.pid = 424242
-        self.stdout = io.BytesIO(output_bytes)
-        self._returncode: int | None = None
-
-    def poll(self) -> int | None:
-        return self._returncode
+    def __init__(self, output_bytes: bytes = b"server ready\n", *, pid: int = 424242) -> None:
+        self.pid = pid
+        self.stdout = _FakeStdout(output_bytes)
+        self.returncode: int | None = None
+        self._exit_event = asyncio.Event()
+        self.terminated = False
+        self.killed = False
 
     def terminate(self) -> None:
-        self._returncode = 0
+        self.terminated = True
+        if self.returncode is None:
+            self.returncode = 0
+            self._exit_event.set()
 
     def kill(self) -> None:
-        self._returncode = -9
+        self.killed = True
+        if self.returncode is None:
+            self.returncode = -9
+            self._exit_event.set()
 
-    def wait(self, timeout: float | None = None) -> int:
-        del timeout
-        if self._returncode is None:
-            self._returncode = 0
-        return self._returncode
+    async def wait(self) -> int:
+        await self._exit_event.wait()
+        return 0 if self.returncode is None else self.returncode
 
     def crash(self, code: int = 1) -> None:
-        self._returncode = code
+        self.returncode = code
+        self._exit_event.set()
 
 
 async def test_llama_cpp_supervisor_lifecycle_pdeathsig_and_alerts(
@@ -271,13 +289,13 @@ async def test_llama_cpp_supervisor_lifecycle_pdeathsig_and_alerts(
     captured_kwargs: list[dict[str, object]] = []
     fake_proc = _FakeProcess(b"llama_model_loader: loaded\n")
 
-    def _fake_popen(cmd: list[str], **kw: object) -> _FakeProcess:
-        captured_cmds.append(cmd)
+    async def _fake_exec(*cmd: str, **kw: object) -> _FakeProcess:
+        captured_cmds.append(list(cmd))
         captured_kwargs.append(dict(kw))
         return fake_proc
 
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
     ready = True
 
     async def _probe() -> BackendHealth:
@@ -319,6 +337,147 @@ async def test_llama_cpp_supervisor_lifecycle_pdeathsig_and_alerts(
         categories = [alert.category for alert in manager.recent_alerts()]
         assert AlertCategory.SUBPROCESS_CRASH in categories
         assert AlertCategory.TIMEOUT in categories
+    finally:
+        await supervisor.stop()
+        manager.close()
+
+
+async def test_llama_cpp_supervisor_watchdog_auto_restart_and_budget_exhaustion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Post-ready crashes auto-restart with backoff and emit CRITICAL when budget exhausts."""
+    exe_path = tmp_path / "llama-server"
+    exe_path.write_bytes(b"ELF")
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    profile = _sample_profile()
+    (models_dir / profile.hf_filename).write_bytes(b"GGUF")
+    log_dir = tmp_path / "logs"
+
+    spawned: list[_FakeProcess] = []
+    spawned_events: list[asyncio.Event] = [asyncio.Event(), asyncio.Event(), asyncio.Event()]
+
+    async def _fake_exec(*_cmd: str, **_kw: object) -> _FakeProcess:
+        proc = _FakeProcess(f"boot-{len(spawned)}\n".encode(), pid=5000 + len(spawned))
+        spawned.append(proc)
+        if len(spawned) <= len(spawned_events):
+            spawned_events[len(spawned) - 1].set()
+        return proc
+
+    async def _ok_probe() -> BackendHealth:
+        return BackendHealth(healthy=True, status="ok")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    manager = configure_observability(
+        LoggingConfig(log_dir=log_dir, enable_file_logs=False, alert_cooldown_seconds=0.0)
+    )
+    supervisor = LlamaCppSupervisor(
+        executable_path=exe_path,
+        models_dir=models_dir,
+        log_dir=log_dir,
+        startup_timeout_seconds=1.0,
+        poll_interval_seconds=0.01,
+        health_probe=_ok_probe,
+        restart_window_seconds=60.0,
+        max_restarts=2,
+        restart_backoff_base_seconds=0.01,
+        restart_backoff_max_seconds=0.05,
+    )
+    try:
+        assert (await supervisor.ensure_running(profile)).healthy is True
+        assert len(spawned) == 1
+
+        # Crash #1 triggers ERROR alert and auto-restarts proc #2.
+        spawned[0].crash(code=137)
+        await asyncio.wait_for(spawned_events[1].wait(), timeout=1.0)
+        await asyncio.sleep(0.02)
+        assert supervisor.active_profile() == profile
+        assert (await supervisor.health()).healthy is True
+
+        # Crash #2 triggers ERROR alert and auto-restarts proc #3.
+        spawned[1].crash(code=137)
+        await asyncio.wait_for(spawned_events[2].wait(), timeout=1.0)
+        await asyncio.sleep(0.02)
+        assert supervisor.active_profile() == profile
+
+        # Crash #3 exhausts max_restarts=2 -> CRITICAL alert and no proc #4.
+        spawned[2].crash(code=139)
+        await asyncio.sleep(0.08)
+        assert len(spawned) == 3
+        assert (await supervisor.health()).status == "crashed"
+        assert supervisor.active_profile() is None
+
+        crash_alerts = [
+            a for a in manager.recent_alerts() if a.category is AlertCategory.SUBPROCESS_CRASH
+        ]
+        assert any(a.severity is AlertSeverity.ERROR for a in crash_alerts)
+        assert any(a.severity is AlertSeverity.CRITICAL for a in crash_alerts)
+    finally:
+        await supervisor.stop()
+        manager.close()
+
+
+async def test_llama_cpp_supervisor_zero_spurious_alerts_on_intentional_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Intentional stop(), restart(), profile switch, and cancelling backoff emit no crash alert."""
+    exe_path = tmp_path / "llama-server"
+    exe_path.write_bytes(b"ELF")
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    p1 = _sample_profile(name="p1", hf_filename="p1.gguf")
+    p2 = _sample_profile(name="p2", hf_filename="p2.gguf")
+    (models_dir / p1.hf_filename).write_bytes(b"A")
+    (models_dir / p2.hf_filename).write_bytes(b"B")
+    log_dir = tmp_path / "logs"
+
+    spawned: list[_FakeProcess] = []
+
+    async def _fake_exec(*_cmd: str, **_kw: object) -> _FakeProcess:
+        proc = _FakeProcess(b"running\n", pid=6000 + len(spawned))
+        spawned.append(proc)
+        return proc
+
+    async def _ok_probe() -> BackendHealth:
+        return BackendHealth(healthy=True, status="ok")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    manager = configure_observability(
+        LoggingConfig(log_dir=log_dir, enable_file_logs=False, alert_cooldown_seconds=0.0)
+    )
+    supervisor = LlamaCppSupervisor(
+        executable_path=exe_path,
+        models_dir=models_dir,
+        log_dir=log_dir,
+        startup_timeout_seconds=1.0,
+        poll_interval_seconds=0.01,
+        health_probe=_ok_probe,
+        restart_backoff_base_seconds=5.0,
+    )
+    try:
+        with pytest.raises(InferenceBackendError, match="without an active or explicit"):
+            await supervisor.restart()
+
+        assert (await supervisor.ensure_running(p1)).model_loaded == "p1"
+        assert (await supervisor.restart()).model_loaded == "p1"
+        assert (await supervisor.ensure_running(p2)).model_loaded == "p2"
+        await supervisor.stop()
+        assert (await supervisor.health()).status == "stopped"
+        assert not [
+            a for a in manager.recent_alerts() if a.category is AlertCategory.SUBPROCESS_CRASH
+        ]
+
+        # Crash while backoff is 5.0s, then immediately stop(): cancels pending restart cleanly.
+        assert (await supervisor.ensure_running(p1)).healthy is True
+        count_before_crash = len(spawned)
+        spawned[-1].crash(code=137)
+        await asyncio.sleep(0.02)
+        await supervisor.stop()
+        await asyncio.sleep(0.02)
+        assert len(spawned) == count_before_crash
+        assert (await supervisor.health()).status == "stopped"
     finally:
         await supervisor.stop()
         manager.close()
