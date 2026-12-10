@@ -113,12 +113,16 @@ async def get_usage_analytics(
     _principal: Annotated[AuthPrincipal, Depends(require_scope_dep(ApiScope.ADMIN))],
     services: Annotated[AppServices, Depends(get_services)],
     window_hours: Annotated[int, Query(ge=1, le=2160)] = 24,
+    tenant_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
 ) -> AnalyticsReport:
-    """Return endpoint, principal/client-app, token, and hourly rollup usage metrics."""
+    """Return endpoint, principal/client-app, tenant, token, and hourly rollup usage metrics."""
     if services.analytics_repo is None:
         msg = "Usage analytics repository is not initialized."
         raise LaiError(msg, code="service_unavailable", status_code=503)
-    return await services.analytics_repo.get_report(window_hours=window_hours)
+    return await services.analytics_repo.get_report(
+        window_hours=window_hours,
+        tenant_id=tenant_id,
+    )
 
 
 @router.get("/analytics/config", response_model=AnalyticsConfigResponse)

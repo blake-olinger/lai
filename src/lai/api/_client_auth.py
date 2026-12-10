@@ -79,7 +79,10 @@ async def resolve_authenticated_client_app(
     oauth_cid = (principal.oauth_client_id or "").strip()
     if not oauth_cid:
         return None
-    app = await services.client_app_repo.get_by_oauth_client_id(oauth_cid)
+    app = await services.client_app_repo.get_by_oauth_client_id(
+        oauth_cid,
+        tenant_id=principal.tenant_id,
+    )
     if app is None or not app.is_active():
         return None
     return app
@@ -105,7 +108,10 @@ async def resolve_turn_client_context(
             raise AuthenticationError(msg, details={"principal_id": principal.principal_id})
         return ResolvedClientContext(None, (), ())
 
-    app = await services.client_app_repo.get_by_oauth_client_id(oauth_cid)
+    app = await services.client_app_repo.get_by_oauth_client_id(
+        oauth_cid,
+        tenant_id=principal.tenant_id,
+    )
     if app is None or not app.is_active():
         if requested_tools:
             _logger.warning(
@@ -146,7 +152,10 @@ async def require_authenticated_client_app(
         msg = "Client tool result submission requires an OIDC token bound to a client app."
         raise AuthenticationError(msg, details={"principal_id": principal.principal_id})
 
-    app = await services.client_app_repo.get_by_oauth_client_id(oauth_cid)
+    app = await services.client_app_repo.get_by_oauth_client_id(
+        oauth_cid,
+        tenant_id=principal.tenant_id,
+    )
     if app is None or not app.is_active():
         msg = "OIDC client app is not registered or is inactive."
         raise AuthorizationError(msg, details={"oauth_client_id": oauth_cid})

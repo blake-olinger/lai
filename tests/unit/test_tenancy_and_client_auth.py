@@ -14,6 +14,7 @@ from lai.api._client_auth import (
     resolve_turn_client_context,
 )
 from lai.api._tenancy import (
+    check_inference_queue_capacity,
     enforce_and_wrap_storage_quota,
     enforce_project_quota,
     is_admin_principal,
@@ -35,6 +36,7 @@ from lai.domain.errors import (
 )
 from lai.domain.files import FileKind, FileRecord, FileStatus
 from lai.domain.projects import Project
+from lai.domain.scheduler import JobPriority, LeaseRequest
 from lai.domain.tools import (
     ApprovalStatus,
     PermissionTier,
@@ -329,3 +331,163 @@ async def test_require_project_files_boundaries() -> None:
     with pytest.raises(AuthorizationError) as exc_p:
         await require_project_files(svc, "prj_a", ("fil_a2",), alice)
     assert exc_p.value.details == {"file_id": "fil_a2", "project_id": "prj_a"}
+
+
+async def test_phase4_tenant_isolation_and_two_tier_quotas() -> None:
+    """Kill mutants on tenant_id checks and per-tenant project/storage quota boundaries."""
+    alice_t1 = AuthPrincipal(
+        principal_id="alice",
+        auth_method=AuthMethod.OIDC,
+        scopes=(ApiScope.PROJECTS_WRITE, ApiScope.FILES_WRITE, ApiScope.CHAT_WRITE),
+        oauth_client_id="cid-shared",
+        tenant_id="tenant-a",
+    )
+    alice_t2 = alice_t1.model_copy(update={"tenant_id": "tenant-b"})
+    adm_t2 = alice_t2.model_copy(update={"scopes": (ApiScope.ADMIN,)})
+    prj_t1 = Project(id="prj_t1", name="T1", owner_principal_id="alice", tenant_id="tenant-a")
+    counts = {"owner_proj": 1, "tenant_proj": 2, "owner_bytes": 4, "tenant_bytes": 9}
+
+    class _TenantRepo:
+        async def get(self, pid: str) -> Project | None:
+            return prj_t1 if pid == "prj_t1" else None
+
+        async def count_for_owner(self, _owner: str) -> int:
+            return counts["owner_proj"]
+
+        async def count_for_tenant(self, tenant_id: str) -> int:
+            assert tenant_id == "tenant-a"
+            return counts["tenant_proj"]
+
+        async def sum_bytes_for_owner(self, _owner: str) -> int:
+            return counts["owner_bytes"]
+
+        async def sum_bytes_for_tenant(self, tenant_id: str) -> int:
+            assert tenant_id == "tenant-a"
+            return counts["tenant_bytes"]
+
+    repo = _TenantRepo()
+    svc = cast(
+        "AppServices",
+        SimpleNamespace(
+            settings=LaiSettings(
+                max_projects_per_principal=2,
+                max_projects_per_tenant=3,
+                max_storage_bytes_per_principal=10,
+                max_storage_bytes_per_tenant=10,
+            ),
+            project_repo=repo,
+            file_repo=repo,
+        ),
+    )
+
+    assert (await require_accessible_project(svc, "prj_t1", alice_t1)).id == "prj_t1"
+    with pytest.raises(NotFoundError) as exc_xt:
+        await require_accessible_project(svc, "prj_t1", alice_t2)
+    assert exc_xt.value.details == {"project_id": "prj_t1"}
+    assert (await require_accessible_project(svc, "prj_t1", adm_t2)).id == "prj_t1"
+
+    await enforce_project_quota(svc, alice_t1)
+    counts["tenant_proj"] = 3
+    with pytest.raises(AuthorizationError) as exc_tq:
+        await enforce_project_quota(svc, alice_t1)
+    assert exc_tq.value.code == "quota_exceeded"
+    assert exc_tq.value.details == {
+        "max_projects_per_tenant": "3",
+        "current_tenant_projects": "3",
+        "tenant_id": "tenant-a",
+    }
+
+    async def _chunk(data: bytes) -> AsyncIterator[bytes]:
+        yield data
+
+    ok_stream = await enforce_and_wrap_storage_quota(svc, alice_t1, _chunk(b"1"))
+    assert [c async for c in ok_stream] == [b"1"]
+    over_stream = await enforce_and_wrap_storage_quota(svc, alice_t1, _chunk(b"12"))
+    with pytest.raises(PayloadTooLargeError) as exc_tmid:
+        _ = [c async for c in over_stream]
+    assert exc_tmid.value.details == {
+        "max_storage_bytes_per_tenant": "10",
+        "tenant_id": "tenant-a",
+    }
+    counts["tenant_bytes"] = 10
+    with pytest.raises(PayloadTooLargeError) as exc_tpre:
+        await enforce_and_wrap_storage_quota(svc, alice_t1, _chunk(b""))
+    assert exc_tpre.value.details == {
+        "max_storage_bytes_per_tenant": "10",
+        "tenant_id": "tenant-a",
+    }
+
+
+async def test_phase4_queue_probe_and_tenant_scoped_client_apps() -> None:
+    """Kill mutants in check_inference_queue_capacity and all 3 _client_auth lookup sites."""
+    alice_t1 = AuthPrincipal(
+        principal_id="alice",
+        auth_method=AuthMethod.OIDC,
+        scopes=(ApiScope.CHAT_WRITE,),
+        oauth_client_id="cid-shared",
+        tenant_id="tenant-a",
+    )
+    alice_t2 = alice_t1.model_copy(update={"tenant_id": "tenant-b"})
+    adm_t2 = alice_t2.model_copy(update={"scopes": (ApiScope.ADMIN,)})
+    probed: list[LeaseRequest] = []
+
+    class _ProbeSpooler:
+        async def check_capacity(self, req: LeaseRequest) -> None:
+            probed.append(req)
+
+    svc = cast(
+        "AppServices",
+        SimpleNamespace(
+            settings=LaiSettings(max_queued_jobs_per_principal=2, max_queued_jobs_per_tenant=5),
+            spooler=_ProbeSpooler(),
+        ),
+    )
+    await check_inference_queue_capacity(
+        svc,
+        principal=alice_t1,
+        project_id="prj_t1",
+        session_id="ses_1",
+        priority=JobPriority.APPROVAL_RESUME,
+    )
+    await check_inference_queue_capacity(svc, principal=adm_t2, project_id="prj_t1", session_id="s")
+    assert probed[0].tenant_id == "tenant-a"
+    assert probed[0].principal_id == "alice"
+    assert probed[0].priority is JobPriority.APPROVAL_RESUME
+    assert probed[0].bypass_principal_quota is False
+    assert (probed[0].max_queued_jobs_per_principal, probed[0].max_queued_jobs_per_tenant) == (2, 5)
+    assert probed[1].tenant_id == "tenant-b"
+    assert probed[1].bypass_principal_quota is True
+
+    app_t1 = build_client_app("t1-app", oauth_client_id="cid-shared", tenant_id="tenant-a")
+    seen_tenants: list[str] = []
+
+    class _ScopedAppRepo:
+        async def get_by_oauth_client_id(
+            self,
+            cid: str,
+            *,
+            tenant_id: str = "default",
+        ) -> ClientAppRecord | None:
+            seen_tenants.append(tenant_id)
+            return app_t1 if (cid == "cid-shared" and tenant_id == "tenant-a") else None
+
+        async def touch_last_used(self, _app_id: str, _ts: datetime) -> None:
+            return None
+
+    app_svc = cast("AppServices", SimpleNamespace(client_app_repo=_ScopedAppRepo()))
+    assert await resolve_authenticated_client_app(app_svc, alice_t1) == app_t1
+    assert await resolve_authenticated_client_app(app_svc, alice_t2) is None
+    assert (
+        await resolve_turn_client_context(
+            app_svc, principal=alice_t1, project_id="prj_t1", requested_tools=()
+        )
+    ).client_app_id == app_t1.id
+    assert (
+        await resolve_turn_client_context(
+            app_svc, principal=alice_t2, project_id="prj_t1", requested_tools=()
+        )
+    ).client_app_id is None
+    assert await require_authenticated_client_app(app_svc, alice_t1) == app_t1
+    with pytest.raises(AuthorizationError):
+        await require_authenticated_client_app(app_svc, alice_t2)
+    assert seen_tenants == ["tenant-a", "tenant-b", "tenant-a", "tenant-b", "tenant-a", "tenant-b"]

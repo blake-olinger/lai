@@ -44,6 +44,7 @@ class OpenAIChatCompletionRequest(BaseModel):
 
     model: str | None = Field(default=None, min_length=1)
     messages: list[OpenAIChatMessageInput] = Field(min_length=1)
+    user: str | None = None
     stream: bool = False
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     max_tokens: int | None = Field(default=None, ge=1)
@@ -106,6 +107,14 @@ class OpenAIUsage(StrictModel):
     total_tokens: int = Field(default=0, ge=0)
 
 
+class OpenAIGuardrailMetadata(StrictModel):
+    """Structured guardrail block metadata attached to OpenAI completions when blocked."""
+
+    blocked: bool = True
+    policy: str | None = None
+    direction: str | None = None
+
+
 class OpenAIChatCompletionResponse(StrictModel):
     """Non-streaming OpenAI chat completion response envelope."""
 
@@ -116,6 +125,7 @@ class OpenAIChatCompletionResponse(StrictModel):
     choices: list[OpenAIChatChoice]
     usage: OpenAIUsage
     lai_client_tool_call: ClientToolCallEvent | None = None
+    lai_guardrail: OpenAIGuardrailMetadata | None = None
 
 
 class OpenAIDeltaPayload(StrictModel):
@@ -145,3 +155,4 @@ class OpenAIChatCompletionChunk(StrictModel):
     choices: list[OpenAIStreamChoice]
     usage: OpenAIUsage | None = None
     lai_client_tool_call: ClientToolCallEvent | None = None
+    lai_guardrail: OpenAIGuardrailMetadata | None = None

@@ -14,8 +14,10 @@ from lai.api._streaming import (
     format_orchestrator_sse,
     guard_orchestrator_sse_frames,
     prime_sse_stream,
+    record_post_header_error_status,
 )
 from lai.api._tenancy import (
+    check_inference_queue_capacity,
     require_accessible_project,
     require_accessible_session,
     require_project_files,
@@ -54,6 +56,7 @@ async def create_session(
             request_id=get_request_id(),
             project_id=body.project_id,
             principal_id=principal.principal_id,
+            tenant_id=principal.tenant_id,
         )
         if decision.verdict is GuardrailVerdict.BLOCK:
             raise GuardrailBlockedError(
@@ -144,6 +147,14 @@ async def post_session_message(
         client_allowed_tiers=client_ctx.client_allowed_tiers,
     )
 
+    await check_inference_queue_capacity(
+        services,
+        principal=principal,
+        project_id=session.project_id,
+        session_id=session.id,
+    )
+    on_error_status = record_post_header_error_status(request)
+
     if body.stream:
         primed = await prime_sse_stream(
             track_turn_stream(
@@ -164,7 +175,10 @@ async def post_session_message(
             "X-Accel-Buffering": "no",
         }
         return StreamingResponse(
-            guard_orchestrator_sse_frames(format_orchestrator_sse(primed.events)),
+            guard_orchestrator_sse_frames(
+                format_orchestrator_sse(primed.events),
+                on_error_status=on_error_status,
+            ),
             media_type="text/event-stream",
             headers=headers,
         )
@@ -179,7 +193,11 @@ async def post_session_message(
         threshold_seconds=services.settings.json_keepalive_threshold_seconds,
         interval_seconds=services.settings.keepalive_interval_seconds,
         is_disconnected=request.is_disconnected,
-        error_serializer=lambda exc: serialize_post_header_error_json(exc, request_id=req_id),
+        error_serializer=lambda exc: serialize_post_header_error_json(
+            exc,
+            request_id=req_id,
+            on_error_status=on_error_status,
+        ),
     )
     if isinstance(outcome, TurnOutput):
         headers = build_guardrail_headers(

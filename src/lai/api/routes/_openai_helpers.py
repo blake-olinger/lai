@@ -13,6 +13,7 @@ from lai.api.schemas.openai import (
     OpenAIChatCompletionResponse,
     OpenAIDeltaPayload,
     OpenAIDeltaToolCall,
+    OpenAIGuardrailMetadata,
     OpenAIStreamChoice,
     OpenAIToolCall,
     OpenAIToolFunction,
@@ -202,6 +203,17 @@ def resolve_openai_model(
     return profile.name, None
 
 
+def _build_guardrail_metadata(output: TurnOutput) -> OpenAIGuardrailMetadata | None:
+    """Return structured guardrail metadata when a turn was blocked by guardrails."""
+    if not output.guardrail_blocked:
+        return None
+    return OpenAIGuardrailMetadata(
+        blocked=True,
+        policy=output.guardrail_policy,
+        direction=output.guardrail_direction,
+    )
+
+
 def build_completion_response(
     output: TurnOutput,
     meta: StreamMeta,
@@ -243,16 +255,18 @@ def build_completion_response(
             total_tokens=output.usage.total_tokens,
         ),
         lai_client_tool_call=client_tc,
+        lai_guardrail=_build_guardrail_metadata(output),
     )
 
 
-def make_chunk_sse(
+def make_chunk_sse(  # noqa: PLR0913
     meta: StreamMeta,
     delta: OpenAIDeltaPayload,
     *,
     finish_reason: str | None = None,
     usage: OpenAIUsage | None = None,
     lai_client_tool_call: ClientToolCallEvent | None = None,
+    lai_guardrail: OpenAIGuardrailMetadata | None = None,
 ) -> str:
     """Serialize one OpenAI chat.completion.chunk SSE data frame."""
     chunk = OpenAIChatCompletionChunk(
@@ -262,6 +276,7 @@ def make_chunk_sse(
         choices=[OpenAIStreamChoice(index=0, delta=delta, finish_reason=finish_reason)],
         usage=usage,
         lai_client_tool_call=lai_client_tool_call,
+        lai_guardrail=lai_guardrail,
     )
     return f"data: {chunk.model_dump_json()}\n\n"
 
@@ -342,6 +357,7 @@ async def format_openai_sse(
                     completion_tokens=event.output.usage.completion_tokens,
                     total_tokens=event.output.usage.total_tokens,
                 ),
+                lai_guardrail=_build_guardrail_metadata(event.output),
             )
 
     yield "data: [DONE]\n\n"

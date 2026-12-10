@@ -87,13 +87,20 @@ Cloudflare 524 origin timeouts:
 
 **List Client Apps**
 
-List all registered client applications and their bound OAuth client IDs.
+List registered client applications, optionally filtered by tenant_id.
+
+**Parameters**
+
+| Name | In | Required | Type | Details |
+| --- | --- | --- | --- | --- |
+| `tenant_id` | query | no | string \| null | - |
 
 **Responses**
 
 | Status | Description | Schema |
 | --- | --- | --- |
 | `200` | Successful Response | `application/json`: [`ClientAppListResponse`](#schema-clientapplistresponse) |
+| `422` | Validation Error | `application/json`: [`HTTPValidationError`](#schema-httpvalidationerror) |
 
 ### `POST /v1/client-apps`
 
@@ -113,6 +120,7 @@ Register a new client application bound to an OAuth client ID.
 | `name` | string | yes | minLength=1; maxLength=120 |
 | `oauth_client_id` | string | yes | minLength=1; maxLength=256 |
 | `registered_tools` | array[[`ToolSpec`](#schema-toolspec)] | no | default=`[]` |
+| `tenant_id` | string | no | default=`'default'`; minLength=1; maxLength=64 |
 
 **Responses**
 
@@ -346,6 +354,7 @@ OpenAI-compatible chat completions supporting project/file context and keepalive
 | `session_id` | string \| null | no | - |
 | `stream` | boolean | no | default=`False` |
 | `temperature` | number \| null | no | - |
+| `user` | string \| null | no | - |
 
 **Responses**
 
@@ -373,7 +382,7 @@ List configured model profiles in OpenAI /v1/models format.
 
 **List Projects**
 
-List workspace projects scoped to the caller (or all projects for admins).
+List workspace projects scoped to the caller (or filtered by tenant for admins).
 
 **Parameters**
 
@@ -381,6 +390,7 @@ List workspace projects scoped to the caller (or all projects for admins).
 | --- | --- | --- | --- | --- |
 | `limit` | query | no | integer | default=`100`; minimum=1; maximum=500 |
 | `offset` | query | no | integer | default=`0`; minimum=0 |
+| `tenant_id` | query | no | string \| null | - |
 
 **Responses**
 
@@ -393,7 +403,7 @@ List workspace projects scoped to the caller (or all projects for admins).
 
 **Create Project**
 
-Create a new isolated project workspace.
+Create a new isolated project workspace with atomic two-tier quota enforcement.
 
 **Request Body** (required)
 
@@ -676,13 +686,14 @@ Return recent fatal, timeout, crash, storage, and security alerts.
 
 **Get Usage Analytics**
 
-Return endpoint, principal/client-app, token, and hourly rollup usage metrics.
+Return endpoint, principal/client-app, tenant, token, and hourly rollup usage metrics.
 
 **Parameters**
 
 | Name | In | Required | Type | Details |
 | --- | --- | --- | --- | --- |
 | `window_hours` | query | no | integer | default=`24`; minimum=1; maximum=2160 |
+| `tenant_id` | query | no | string \| null | - |
 
 **Responses**
 
@@ -1255,6 +1266,7 @@ Public metadata for a registered OIDC-bound client application.
 | `oauth_client_id` | string | yes | minLength=1; maxLength=256 |
 | `registered_tools` | array[[`ToolSpec`](#schema-toolspec)] | yes | - |
 | `revoked_at` | string (date-time) \| null | no | - |
+| `tenant_id` | string | no | default=`'default'`; minLength=1; maxLength=64 |
 
 <a id="schema-clienttoolcallevent"></a>
 ### `ClientToolCallEvent`
@@ -1314,6 +1326,7 @@ Payload for registering a new OIDC-bound client application.
 | `name` | string | yes | minLength=1; maxLength=120 |
 | `oauth_client_id` | string | yes | minLength=1; maxLength=256 |
 | `registered_tools` | array[[`ToolSpec`](#schema-toolspec)] | no | default=`[]` |
+| `tenant_id` | string | no | default=`'default'`; minLength=1; maxLength=64 |
 
 <a id="schema-deleteresponse"></a>
 ### `DeleteResponse`
@@ -1711,6 +1724,7 @@ Drop-in OpenAI /v1/chat/completions payload with optional LAI routing fields.
 | `session_id` | string \| null | no | - |
 | `stream` | boolean | no | default=`False` |
 | `temperature` | number \| null | no | - |
+| `user` | string \| null | no | - |
 
 <a id="schema-openaichatcompletionresponse"></a>
 ### `OpenAIChatCompletionResponse`
@@ -1723,6 +1737,7 @@ Non-streaming OpenAI chat completion response envelope.
 | `created` | integer | yes | - |
 | `id` | string | yes | minLength=1 |
 | `lai_client_tool_call` | [`ClientToolCallEvent`](#schema-clienttoolcallevent) \| null | no | - |
+| `lai_guardrail` | [`OpenAIGuardrailMetadata`](#schema-openaiguardrailmetadata) \| null | no | - |
 | `model` | string | yes | minLength=1 |
 | `object` | string | no | const=`'chat.completion'`; default=`'chat.completion'` |
 | `usage` | [`OpenAIUsage`](#schema-openaiusage) | yes | - |
@@ -1737,6 +1752,17 @@ Incoming OpenAI message supporting text strings or multimodal text parts.
 | `content` | string \| array[object] \| null | no | - |
 | `name` | string \| null | no | - |
 | `role` | string | yes | minLength=1 |
+
+<a id="schema-openaiguardrailmetadata"></a>
+### `OpenAIGuardrailMetadata`
+
+Structured guardrail block metadata attached to OpenAI completions when blocked.
+
+| Field | Type | Required | Details |
+| --- | --- | --- | --- |
+| `blocked` | boolean | no | default=`True` |
+| `direction` | string \| null | no | - |
+| `policy` | string \| null | no | - |
 
 <a id="schema-openaimodelinfo"></a>
 ### `OpenAIModelInfo`

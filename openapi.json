@@ -783,6 +783,13 @@
               }
             ],
             "title": "Revoked At"
+          },
+          "tenant_id": {
+            "default": "default",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Tenant Id",
+            "type": "string"
           }
         },
         "required": [
@@ -985,6 +992,13 @@
             },
             "title": "Registered Tools",
             "type": "array"
+          },
+          "tenant_id": {
+            "default": "default",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Tenant Id",
+            "type": "string"
           }
         },
         "required": [
@@ -2366,6 +2380,17 @@
               }
             ],
             "title": "Temperature"
+          },
+          "user": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User"
           }
         },
         "required": [
@@ -2398,6 +2423,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/ClientToolCallEvent"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lai_guardrail": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OpenAIGuardrailMetadata"
               },
               {
                 "type": "null"
@@ -2472,6 +2507,41 @@
           "role"
         ],
         "title": "OpenAIChatMessageInput",
+        "type": "object"
+      },
+      "OpenAIGuardrailMetadata": {
+        "additionalProperties": false,
+        "description": "Structured guardrail block metadata attached to OpenAI completions when blocked.",
+        "properties": {
+          "blocked": {
+            "default": true,
+            "title": "Blocked",
+            "type": "boolean"
+          },
+          "direction": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Direction"
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy"
+          }
+        },
+        "title": "OpenAIGuardrailMetadata",
         "type": "object"
       },
       "OpenAIModelInfo": {
@@ -4922,8 +4992,28 @@
     },
     "/v1/client-apps": {
       "get": {
-        "description": "List all registered client applications and their bound OAuth client IDs.",
+        "description": "List registered client applications, optionally filtered by tenant_id.",
         "operationId": "list_client_apps_v1_client_apps_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tenant Id"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -4934,6 +5024,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "List Client Apps",
@@ -5532,7 +5632,7 @@
     },
     "/v1/projects": {
       "get": {
-        "description": "List workspace projects scoped to the caller (or all projects for admins).",
+        "description": "List workspace projects scoped to the caller (or filtered by tenant for admins).",
         "operationId": "list_projects_v1_projects_get",
         "parameters": [
           {
@@ -5556,6 +5656,24 @@
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tenant Id"
             }
           }
         ],
@@ -5587,7 +5705,7 @@
         ]
       },
       "post": {
-        "description": "Create a new isolated project workspace.",
+        "description": "Create a new isolated project workspace with atomic two-tier quota enforcement.",
         "operationId": "create_project_v1_projects_post",
         "requestBody": {
           "content": {
@@ -6114,7 +6232,7 @@
     },
     "/v1/system/analytics": {
       "get": {
-        "description": "Return endpoint, principal/client-app, token, and hourly rollup usage metrics.",
+        "description": "Return endpoint, principal/client-app, tenant, token, and hourly rollup usage metrics.",
         "operationId": "get_usage_analytics_v1_system_analytics_get",
         "parameters": [
           {
@@ -6127,6 +6245,24 @@
               "minimum": 1,
               "title": "Window Hours",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tenant Id"
             }
           }
         ],
