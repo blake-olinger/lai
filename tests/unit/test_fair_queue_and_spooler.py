@@ -47,21 +47,27 @@ def _cleanup_logging() -> Generator[None]:
     root.handlers.clear()
 
 
-def _req(
+def _req(  # noqa: PLR0913
     job_id: str,
     *,
     principal_id: str = "usr_1",
+    tenant_id: str = "default",
     session_id: str = "ses_1",
     priority: JobPriority = JobPriority.INTERACTIVE,
     bypass_principal_quota: bool = False,
+    user_cap: int | None = None,
+    tenant_cap: int | None = None,
 ) -> LeaseRequest:
     return LeaseRequest(
         job_id=job_id,
         session_id=session_id,
         project_id="prj_1",
         principal_id=principal_id,
+        tenant_id=tenant_id,
         priority=priority,
         bypass_principal_quota=bypass_principal_quota,
+        max_queued_jobs_per_principal=user_cap,
+        max_queued_jobs_per_tenant=tenant_cap,
     )
 
 
@@ -155,6 +161,164 @@ def test_fair_queue_two_level_principal_round_robin_and_quota() -> None:
     )
     expected_order = ["a_s1", "b_s1", "a_s2", "a_bypass"]
     assert [item.job_id for item in iter(queue.dequeue, None)] == expected_order
+
+
+def test_fair_queue_three_level_tenant_principal_session_round_robin() -> None:
+    """Noisy tenant cannot starve sibling tenant, nor noisy user starve sibling user."""
+    queue = FairPriorityQueue(max_queued_jobs=32)
+    for idx in range(10):
+        queue.enqueue(_req(f"a_u{idx}", tenant_id="t_a", principal_id=f"u{idx}", session_id="s"))
+    queue.enqueue(_req("b_1", tenant_id="t_b", principal_id="b_user", session_id="sb_1"))
+    queue.enqueue(_req("b_2", tenant_id="t_b", principal_id="b_user", session_id="sb_2"))
+
+    order = [item.job_id for item in iter(queue.dequeue, None)]
+    assert order[:5] == ["a_u0", "b_1", "a_u1", "b_2", "a_u2"]
+    assert order[5:] == [f"a_u{idx}" for idx in range(3, 10)]
+    assert queue.counts_by_priority() == {"INTERACTIVE": 0, "APPROVAL_RESUME": 0, "MAP_REDUCE": 0}
+
+    # Within t1, u1 with 4 sessions alternates 1:1 with u2 while t2 alternates outside.
+    for idx in range(4):
+        queue.enqueue(_req(f"t1_u1_{idx}", tenant_id="t1", principal_id="u1", session_id=f"s{idx}"))
+    queue.enqueue(_req("t1_u2_0", tenant_id="t1", principal_id="u2", session_id="s2_0"))
+    queue.enqueue(_req("t1_u2_1", tenant_id="t1", principal_id="u2", session_id="s2_1"))
+    queue.enqueue(_req("t2_u3_0", tenant_id="t2", principal_id="u3", session_id="s3_0"))
+    queue.enqueue(_req("t2_mr", tenant_id="t2", principal_id="u3", priority=JobPriority.MAP_REDUCE))
+    assert [item.job_id for item in iter(queue.dequeue, None)] == [
+        "t1_u1_0",
+        "t2_u3_0",
+        "t1_u2_0",
+        "t1_u1_1",
+        "t1_u2_1",
+        "t1_u1_2",
+        "t1_u1_3",
+        "t2_mr",
+    ]
+
+
+def test_fair_queue_per_tenant_quota_and_per_request_overrides() -> None:
+    """Queue enforces per-tenant limits and per-request principal/tenant overrides."""
+    queue = FairPriorityQueue(
+        max_queued_jobs=10,
+        max_queued_jobs_per_principal=2,
+        max_queued_jobs_per_tenant=2,
+    )
+    queue.enqueue(_req("ta_1", tenant_id="tenant_a", principal_id="u1", session_id="s1"))
+    queue.enqueue(_req("ta_2", tenant_id="tenant_a", principal_id="u2", session_id="s2"))
+    assert queue.queued_count_for_tenant("tenant_a") == MAX_QUEUE_TWO
+
+    with pytest.raises(QueueFullError) as tenant_exc:
+        queue.enqueue(_req("ta_3", tenant_id="tenant_a", principal_id="u3", session_id="s3"))
+    assert tenant_exc.value.status_code == HTTP_SERVICE_UNAVAILABLE
+    assert tenant_exc.value.details == {"tenant_id": "tenant_a", "max_queued_jobs_per_tenant": "2"}
+
+    # Sibling tenant is unaffected; admin bypass skips tenant/principal soft caps.
+    queue.enqueue(_req("tb_1", tenant_id="tenant_b", principal_id="b1", session_id="sb1"))
+    queue.enqueue(
+        _req(
+            "ta_admin",
+            tenant_id="tenant_a",
+            principal_id="u3",
+            bypass_principal_quota=True,
+            user_cap=1,
+            tenant_cap=1,
+        )
+    )
+    assert queue.queued_count_for_tenant("tenant_a") == THREE_TURNS
+
+    # Tighter and looser per-request tenant overrides replace queue default 2.
+    with pytest.raises(QueueFullError) as tight_t:
+        queue.enqueue(_req("tb_2", tenant_id="tenant_b", principal_id="b2", tenant_cap=1))
+    assert tight_t.value.details == {"tenant_id": "tenant_b", "max_queued_jobs_per_tenant": "1"}
+
+    queue.enqueue(_req("ta_4", tenant_id="tenant_a", principal_id="u4", tenant_cap=4))
+    with pytest.raises(QueueFullError) as loose_t:
+        queue.enqueue(_req("ta_5", tenant_id="tenant_a", principal_id="u5", tenant_cap=4))
+    assert loose_t.value.details == {"tenant_id": "tenant_a", "max_queued_jobs_per_tenant": "4"}
+
+    # Tighter and looser per-request principal overrides replace queue default 2.
+    with pytest.raises(QueueFullError) as tight_u:
+        queue.enqueue(
+            _req("tb_b1_2", tenant_id="tenant_b", principal_id="b1", user_cap=1, tenant_cap=5)
+        )
+    assert tight_u.value.details == {"principal_id": "b1", "max_queued_jobs_per_principal": "1"}
+
+    for idx in (2, 3):
+        queue.enqueue(
+            _req(
+                f"tb_b1_ok{idx}", tenant_id="tenant_b", principal_id="b1", user_cap=3, tenant_cap=5
+            )
+        )
+    with pytest.raises(QueueFullError) as loose_u:
+        queue.enqueue(
+            _req("tb_b1_4", tenant_id="tenant_b", principal_id="b1", user_cap=3, tenant_cap=5)
+        )
+    assert loose_u.value.details == {"principal_id": "b1", "max_queued_jobs_per_principal": "3"}
+
+
+async def test_spooler_check_capacity_idle_busy_and_overrides() -> None:
+    """check_capacity passes when idle and enforces global, tenant, and user limits when busy."""
+    spooler = InferenceSpooler(
+        max_queued_jobs=3, max_queued_jobs_per_principal=1, max_queued_jobs_per_tenant=2
+    )
+    await spooler.check_capacity(_req("probe_idle", tenant_id="t1", principal_id="u1"))
+    assert (spooler.snapshot().total_rejected, spooler.snapshot().queued_count) == (0, 0)
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(req: LeaseRequest, *, is_holder: bool = False) -> None:
+        async with spooler.lease(req):
+            if is_holder:
+                entered.set()
+                await release.wait()
+
+    t_hold = asyncio.create_task(
+        hold(_req("act", tenant_id="t1", principal_id="u1"), is_holder=True)
+    )
+    await entered.wait()
+
+    await spooler.check_capacity(_req("probe_ok", tenant_id="t1", principal_id="u1"))
+    assert (spooler.snapshot().queued_count, spooler.snapshot().total_rejected) == (0, 0)
+
+    t_w1 = asyncio.create_task(hold(_req("w1", tenant_id="t1", principal_id="u1", session_id="s2")))
+    await asyncio.sleep(0)
+
+    with pytest.raises(QueueFullError) as user_exc:
+        await spooler.check_capacity(_req("p_u1", tenant_id="t1", principal_id="u1"))
+    assert user_exc.value.details == {"principal_id": "u1", "max_queued_jobs_per_principal": "1"}
+    assert spooler.snapshot().total_rejected == 1
+
+    with pytest.raises(QueueFullError) as override_exc:
+        await spooler.check_capacity(
+            _req("p_u2_t", tenant_id="t1", principal_id="u2", tenant_cap=1)
+        )
+    assert override_exc.value.details == {"tenant_id": "t1", "max_queued_jobs_per_tenant": "1"}
+    assert spooler.snapshot().total_rejected == MAX_QUEUE_TWO
+
+    t_w2 = asyncio.create_task(hold(_req("w2", tenant_id="t1", principal_id="u2", session_id="s3")))
+    await asyncio.sleep(0)
+
+    with pytest.raises(QueueFullError) as tenant_exc:
+        await spooler.check_capacity(_req("p_u3", tenant_id="t1", principal_id="u3"))
+    assert tenant_exc.value.details == {"tenant_id": "t1", "max_queued_jobs_per_tenant": "2"}
+    assert spooler.snapshot().total_rejected == THREE_TURNS
+
+    await spooler.check_capacity(
+        _req("p_adm", tenant_id="t1", principal_id="u1", bypass_principal_quota=True)
+    )
+
+    t_w3 = asyncio.create_task(hold(_req("w3", tenant_id="t2", principal_id="u9", session_id="s9")))
+    await asyncio.sleep(0)
+
+    with pytest.raises(QueueFullError) as global_exc:
+        await spooler.check_capacity(
+            _req("p_global", tenant_id="t3", principal_id="adm", bypass_principal_quota=True)
+        )
+    assert global_exc.value.details == {"max_queued_jobs": "3"}
+    assert spooler.snapshot().total_rejected == EXPECTED_FOUR
+
+    release.set()
+    await asyncio.gather(t_hold, t_w1, t_w2, t_w3)
+    assert (spooler.snapshot().active_job_id, spooler.snapshot().queued_count) == (None, 0)
 
 
 async def test_spooler_preemption_eviction_queue_full_and_log_binding(tmp_path: Path) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,21 +51,27 @@ def _cleanup_logging() -> Generator[None]:
     root.handlers.clear()
 
 
-def _req(
+def _req(  # noqa: PLR0913
     job_id: str,
     session_id: str = "ses_1",
     *,
     principal_id: str = "anonymous",
+    tenant_id: str = "default",
     priority: JobPriority = JobPriority.INTERACTIVE,
     bypass_principal_quota: bool = False,
+    max_queued_jobs_per_principal: int | None = None,
+    max_queued_jobs_per_tenant: int | None = None,
 ) -> LeaseRequest:
     return LeaseRequest(
         job_id=job_id,
         session_id=session_id,
         project_id="prj_1",
         principal_id=principal_id,
+        tenant_id=tenant_id,
         priority=priority,
         bypass_principal_quota=bypass_principal_quota,
+        max_queued_jobs_per_principal=max_queued_jobs_per_principal,
+        max_queued_jobs_per_tenant=max_queued_jobs_per_tenant,
     )
 
 
@@ -75,15 +82,138 @@ def test_validation_guards_for_queue_and_spooler() -> None:
     with pytest.raises(ValidationFailedError):
         FairPriorityQueue(max_queued_jobs=4, max_queued_jobs_per_principal=0)
     with pytest.raises(ValidationFailedError):
+        FairPriorityQueue(max_queued_jobs=4, max_queued_jobs_per_tenant=0)
+    with pytest.raises(ValidationFailedError):
         InferenceSpooler(acquire_timeout_seconds=0.0)
     with pytest.raises(ValidationFailedError):
         InferenceSpooler(max_queued_jobs_per_principal=0)
+    with pytest.raises(ValidationFailedError):
+        InferenceSpooler(max_queued_jobs_per_tenant=0)
 
     queue = FairPriorityQueue(max_queued_jobs=2)
+    assert queue.is_empty() is True
+    assert 123 not in queue
     req = _req("dup_job")
     queue.enqueue(req)
+    assert queue.is_empty() is False
+    assert "dup_job" in queue
     with pytest.raises(ValidationFailedError):
         queue.enqueue(req)
+
+
+def test_fair_queue_reconfigure_tenant_limit_sentinel_and_validation() -> None:
+    """reconfigure preserves per-tenant cap when omitted, updates or clears it when passed."""
+    queue = FairPriorityQueue(
+        max_queued_jobs=5,
+        max_queued_jobs_per_principal=2,
+        max_queued_jobs_per_tenant=3,
+    )
+    assert queue.max_queued_jobs_per_tenant == _THREE
+
+    # Legacy 2-kwarg call leaves max_queued_jobs_per_tenant untouched.
+    queue.reconfigure(max_queued_jobs=4, max_queued_jobs_per_principal=2)
+    assert (
+        queue.max_queued_jobs,
+        queue.max_queued_jobs_per_principal,
+        queue.max_queued_jobs_per_tenant,
+    ) == (4, _TWO, _THREE)
+
+    # Validation failure must be atomic and preserve prior limits.
+    with pytest.raises(ValidationFailedError):
+        queue.reconfigure(
+            max_queued_jobs=8,
+            max_queued_jobs_per_principal=4,
+            max_queued_jobs_per_tenant=0,
+        )
+    assert (
+        queue.max_queued_jobs,
+        queue.max_queued_jobs_per_principal,
+        queue.max_queued_jobs_per_tenant,
+    ) == (4, _TWO, _THREE)
+
+    # Explicit integer updates per-tenant limit and enforces it on new enqueues.
+    queue.reconfigure(
+        max_queued_jobs=4,
+        max_queued_jobs_per_principal=2,
+        max_queued_jobs_per_tenant=1,
+    )
+    assert queue.max_queued_jobs_per_tenant == 1
+    queue.enqueue(_req("t1_1", tenant_id="t1", principal_id="u1", session_id="s1"))
+    with pytest.raises(QueueFullError) as exc_info:
+        queue.enqueue(_req("t1_2", tenant_id="t1", principal_id="u2", session_id="s2"))
+    assert exc_info.value.details == {"tenant_id": "t1", "max_queued_jobs_per_tenant": "1"}
+
+    # Explicit None clears per-tenant limit.
+    queue.reconfigure(
+        max_queued_jobs=4,
+        max_queued_jobs_per_principal=2,
+        max_queued_jobs_per_tenant=None,
+    )
+    assert queue.max_queued_jobs_per_tenant is None
+    queue.enqueue(_req("t1_2", tenant_id="t1", principal_id="u2", session_id="s2"))
+    assert queue.queued_count_for_tenant("t1") == _TWO
+
+
+def test_fair_queue_counter_cleanup_and_inner_structure_pruning() -> None:
+    """Dequeue and evict decrement tenant/principal counters and prune all empty inner lanes."""
+    queue = FairPriorityQueue(max_queued_jobs=16)
+    queue.enqueue(_req("a_p1_s1", tenant_id="t_a", principal_id="p1", session_id="s1"))
+    queue.enqueue(_req("a_p1_s2", tenant_id="t_a", principal_id="p1", session_id="s2"))
+    queue.enqueue(_req("a_p2_s3", tenant_id="t_a", principal_id="p2", session_id="s3"))
+    queue.enqueue(_req("b_p3_s4", tenant_id="t_b", principal_id="p3", session_id="s4"))
+    queue.enqueue(
+        _req(
+            "a_p1_mr",
+            tenant_id="t_a",
+            principal_id="p1",
+            session_id="s5",
+            priority=JobPriority.MAP_REDUCE,
+        )
+    )
+    assert queue.queued_count_for_tenant("t_a") == 4
+    assert queue.queued_count_for_tenant("t_b") == 1
+    assert queue.queued_count_for_principal("p1") == _THREE
+    assert queue.tracked_tenant_count == _TWO
+    assert queue.tracked_principal_count == _THREE
+
+    # Evict only job of a session lane (s1) while sibling s2 stays in p1.
+    assert queue.evict("a_p1_s1") is True
+    assert queue.queued_count_for_principal("p1") == _TWO
+    assert queue.queued_count_for_tenant("t_a") == _THREE
+
+    # Evict only job of principal p2 in t_a; principal p2 must be pruned cleanly.
+    assert queue.evict("a_p2_s3") is True
+    assert queue.queued_count_for_principal("p2") == 0
+    assert queue.tracked_principal_count == _TWO
+    assert queue.queued_count_for_tenant("t_a") == _TWO
+
+    # Evict only job of tenant t_b; tenant t_b must be pruned cleanly.
+    assert queue.evict("b_p3_s4") is True
+    assert queue.queued_count_for_tenant("t_b") == 0
+    assert queue.tracked_tenant_count == 1
+    assert queue.tracked_principal_count == 1
+
+    # Re-enqueueing into previously pruned tenant, principal, and session must succeed and dequeue.
+    queue.enqueue(_req("b_re", tenant_id="t_b", principal_id="p3", session_id="s4"))
+    queue.enqueue(_req("a_p2_re", tenant_id="t_a", principal_id="p2", session_id="s3"))
+    queue.enqueue(_req("a_p1_s1_re", tenant_id="t_a", principal_id="p1", session_id="s1"))
+
+    drained = [item.job_id for item in iter(queue.dequeue, None)]
+    assert drained == ["a_p1_s2", "b_re", "a_p2_re", "a_p1_s1_re", "a_p1_mr"]
+    assert queue.is_empty() is True
+    assert queue.tracked_tenant_count == 0
+    assert queue.tracked_principal_count == 0
+    assert queue.queued_count_for_tenant("t_a") == 0
+    assert queue.queued_count_for_tenant("t_b") == 0
+    assert queue.counts_by_priority() == {"INTERACTIVE": 0, "APPROVAL_RESUME": 0, "MAP_REDUCE": 0}
+
+    # Re-enqueue after full drain confirms inner band/tenant/principal dicts were pruned.
+    queue.enqueue(_req("post_drain", tenant_id="t_a", principal_id="p1", session_id="s1"))
+    popped = queue.dequeue()
+    assert popped is not None
+    assert popped.job_id == "post_drain"
+    assert queue.tracked_tenant_count == 0
+    assert queue.tracked_principal_count == 0
 
 
 def test_hierarchical_round_robin_interleaves_across_many_sessions() -> None:
@@ -232,6 +362,102 @@ async def test_spooler_timeout_emits_alert(tmp_path: Path) -> None:
     assert sink.events[0].category is AlertCategory.TIMEOUT
     assert sink.events[0].component == "scheduler"
     assert sink.events[0].job_id == "job_timed"
+
+
+async def test_spooler_tenant_quota_reconfigure_cancel_and_logs(tmp_path: Path) -> None:
+    """Spooler enforces per-tenant quotas, hot-swaps limits, cleans up on cancel, logs tenant."""
+    manager = configure_observability(
+        LoggingConfig(log_dir=tmp_path, enable_file_logs=True, json_console=True)
+    )
+    try:
+        spooler = InferenceSpooler(
+            max_queued_jobs=8,
+            max_queued_jobs_per_principal=2,
+            max_queued_jobs_per_tenant=2,
+        )
+        with pytest.raises(ValidationFailedError):
+            async with spooler.lease(_req("bad_timeout"), timeout_seconds=0.0):
+                pass
+
+        entered, release = asyncio.Event(), asyncio.Event()
+        order: list[str] = []
+
+        async def hold(req: LeaseRequest, *, is_holder: bool = False) -> None:
+            async with spooler.lease(req):
+                order.append(req.job_id)
+                if is_holder:
+                    entered.set()
+                    await release.wait()
+
+        t_hold = asyncio.create_task(
+            hold(_req("holder", tenant_id="t1", principal_id="u1"), is_holder=True)
+        )
+        await entered.wait()
+
+        t_w1 = asyncio.create_task(
+            hold(_req("t1_u1", session_id="s2", tenant_id="t1", principal_id="u1"))
+        )
+        t_w2 = asyncio.create_task(
+            hold(_req("t1_u2", session_id="s3", tenant_id="t1", principal_id="u2"))
+        )
+        await asyncio.sleep(0)
+
+        # Tenant t1 is at cap 2 -> u3 rejected via check_capacity and lease().
+        with pytest.raises(QueueFullError) as cap_exc:
+            await spooler.check_capacity(
+                _req("probe_t1", session_id="s4", tenant_id="t1", principal_id="u3")
+            )
+        assert cap_exc.value.details == {"tenant_id": "t1", "max_queued_jobs_per_tenant": "2"}
+
+        # Cancel t_w2 -> frees a slot for tenant t1 immediately.
+        t_w2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_w2
+
+        t_w3 = asyncio.create_task(
+            hold(_req("t1_u3", session_id="s4", tenant_id="t1", principal_id="u3"))
+        )
+        await asyncio.sleep(0)
+
+        # 2-kwarg reconfigure preserves max_queued_jobs_per_tenant=2.
+        spooler.reconfigure(max_queued_jobs=6, max_queued_jobs_per_principal=2)
+        with pytest.raises(QueueFullError) as preserved_exc:
+            await spooler.check_capacity(
+                _req("probe_t1_again", session_id="s5", tenant_id="t1", principal_id="u4")
+            )
+        assert preserved_exc.value.details == {
+            "tenant_id": "t1",
+            "max_queued_jobs_per_tenant": "2",
+        }
+
+        # 3-kwarg reconfigure raises tenant cap to 3, allowing u4 to queue.
+        spooler.reconfigure(
+            max_queued_jobs=6,
+            max_queued_jobs_per_principal=2,
+            max_queued_jobs_per_tenant=3,
+        )
+        t_w4 = asyncio.create_task(
+            hold(_req("t1_u4", session_id="s5", tenant_id="t1", principal_id="u4"))
+        )
+        await asyncio.sleep(0)
+
+        release.set()
+        await asyncio.gather(t_hold, t_w1, t_w3, t_w4)
+        assert order == ["holder", "t1_u1", "t1_u3", "t1_u4"]
+
+        entries = [
+            json.loads(line)
+            for line in (tmp_path / "lai.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        full_logs = [entry for entry in entries if entry.get("event") == "spooler_queue_full"]
+        assert len(full_logs) == _TWO
+        assert all(entry.get("tenant_id") == "t1" for entry in full_logs)
+        acq_logs = [entry for entry in entries if entry.get("event") == "spooler_lease_acquired"]
+        assert any(
+            entry.get("tenant_id") == "t1" and entry.get("job_id") == "t1_u4" for entry in acq_logs
+        )
+    finally:
+        manager.close()
 
 
 async def test_keepalive_error_propagation_and_stream_disconnect() -> None:

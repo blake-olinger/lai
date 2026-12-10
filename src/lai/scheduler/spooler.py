@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from lai.domain.errors import QueueFullError, ValidationFailedError
 from lai.domain.observability import AlertCategory
@@ -18,6 +18,13 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
 
 
+class _Unset:
+    """Sentinel distinguishing omitted reconfigure parameters from explicit None."""
+
+
+_UNSET: Final = _Unset()
+
+
 class InferenceSpooler(InferenceSpoolerPort):
     """Single-slot (max_inflight == 1) fair priority spooler for GPU inference."""
 
@@ -26,6 +33,7 @@ class InferenceSpooler(InferenceSpoolerPort):
         max_queued_jobs: int = 64,
         *,
         max_queued_jobs_per_principal: int | None = None,
+        max_queued_jobs_per_tenant: int | None = None,
         acquire_timeout_seconds: float | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -35,6 +43,7 @@ class InferenceSpooler(InferenceSpoolerPort):
         self._queue = FairPriorityQueue(
             max_queued_jobs=max_queued_jobs,
             max_queued_jobs_per_principal=max_queued_jobs_per_principal,
+            max_queued_jobs_per_tenant=max_queued_jobs_per_tenant,
         )
         self._acquire_timeout_seconds = acquire_timeout_seconds
         self._clock = clock
@@ -53,16 +62,30 @@ class InferenceSpooler(InferenceSpoolerPort):
         *,
         max_queued_jobs: int,
         max_queued_jobs_per_principal: int | None,
+        max_queued_jobs_per_tenant: int | _Unset | None = _UNSET,
     ) -> None:
         """Update queue capacity limits in place without dropping queued or active leases."""
+        if isinstance(max_queued_jobs_per_tenant, _Unset):
+            self._queue.reconfigure(
+                max_queued_jobs=max_queued_jobs,
+                max_queued_jobs_per_principal=max_queued_jobs_per_principal,
+            )
+            return
         self._queue.reconfigure(
             max_queued_jobs=max_queued_jobs,
             max_queued_jobs_per_principal=max_queued_jobs_per_principal,
+            max_queued_jobs_per_tenant=max_queued_jobs_per_tenant,
         )
 
     async def check_capacity(self, request: LeaseRequest) -> None:
         """Verify whether request can enter the spooler immediately or wait in queue."""
-        del request
+        if self._active_request is None:
+            return
+        try:
+            self._queue.check_capacity(request)
+        except QueueFullError:
+            self._record_queue_rejection(request)
+            raise
 
     @asynccontextmanager
     async def lease(
@@ -83,6 +106,7 @@ class InferenceSpooler(InferenceSpoolerPort):
             job_id=request.job_id,
             session_id=request.session_id,
             project_id=request.project_id,
+            tenant_id=request.tenant_id,
             principal_id=request.principal_id,
         ):
             await self._acquire_slot(request, effective_timeout=effective_timeout)
@@ -153,18 +177,23 @@ class InferenceSpooler(InferenceSpoolerPort):
         try:
             self._queue.enqueue(request)
         except QueueFullError:
-            self._total_rejected += 1
-            self._logger.warning(
-                "spooler_queue_full",
-                priority=request.priority.name,
-                queued_count=len(self._queue),
-                max_queued_jobs=self._queue.max_queued_jobs,
-            )
+            self._record_queue_rejection(request)
             raise
         self._logger.info(
             "spooler_enqueued",
             priority=request.priority.name,
             queued_count=len(self._queue),
+        )
+
+    def _record_queue_rejection(self, request: LeaseRequest) -> None:
+        self._total_rejected += 1
+        self._logger.warning(
+            "spooler_queue_full",
+            priority=request.priority.name,
+            tenant_id=request.tenant_id,
+            principal_id=request.principal_id,
+            queued_count=len(self._queue),
+            max_queued_jobs=self._queue.max_queued_jobs,
         )
 
     async def _await_waiter(
