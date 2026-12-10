@@ -415,6 +415,13 @@
             "title": "Principals",
             "type": "array"
           },
+          "tenants": {
+            "items": {
+              "$ref": "#/components/schemas/TenantUsageSummary"
+            },
+            "title": "Tenants",
+            "type": "array"
+          },
           "total_completion_tokens": {
             "minimum": 0.0,
             "title": "Total Completion Tokens",
@@ -443,6 +450,12 @@
           "unique_principals": {
             "minimum": 0.0,
             "title": "Unique Principals",
+            "type": "integer"
+          },
+          "unique_tenants": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Unique Tenants",
             "type": "integer"
           },
           "window_hours": {
@@ -2641,6 +2654,17 @@
             "title": "Request Count",
             "type": "integer"
           },
+          "tenant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant Id"
+          },
           "total_tokens": {
             "minimum": 0.0,
             "title": "Total Tokens",
@@ -2691,6 +2715,12 @@
             "default": "system",
             "minLength": 1,
             "title": "Owner Principal Id",
+            "type": "string"
+          },
+          "tenant_id": {
+            "default": "default",
+            "minLength": 1,
+            "title": "Tenant Id",
             "type": "string"
           },
           "updated_at": {
@@ -3274,6 +3304,58 @@
           "recent_alert_count"
         ],
         "title": "SystemStatusResponse",
+        "type": "object"
+      },
+      "TenantUsageSummary": {
+        "additionalProperties": false,
+        "description": "Aggregated request, error, principal, and token totals per tenant.",
+        "properties": {
+          "completion_tokens": {
+            "minimum": 0.0,
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "error_count": {
+            "minimum": 0.0,
+            "title": "Error Count",
+            "type": "integer"
+          },
+          "prompt_tokens": {
+            "minimum": 0.0,
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "request_count": {
+            "minimum": 0.0,
+            "title": "Request Count",
+            "type": "integer"
+          },
+          "tenant_id": {
+            "minLength": 1,
+            "title": "Tenant Id",
+            "type": "string"
+          },
+          "total_tokens": {
+            "minimum": 0.0,
+            "title": "Total Tokens",
+            "type": "integer"
+          },
+          "unique_principals": {
+            "minimum": 0.0,
+            "title": "Unique Principals",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tenant_id",
+          "request_count",
+          "error_count",
+          "unique_principals",
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens"
+        ],
+        "title": "TenantUsageSummary",
         "type": "object"
       },
       "TestAlertRequest": {

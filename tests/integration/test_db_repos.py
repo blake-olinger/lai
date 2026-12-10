@@ -323,7 +323,7 @@ async def test_client_app_repository_and_legacy_schema_migration(tmp_path: Path)
 
     async with db_mod.SqliteDatabase(legacy_path) as db:
         leg_proj = _must(await db_mod.SqliteProjectRepository(db).get("prj_legacy"))
-        assert leg_proj.owner_principal_id == "system"
+        assert (leg_proj.owner_principal_id, leg_proj.tenant_id) == ("system", "default")
         msgs = await db_mod.SqliteSessionRepository(db).list_messages("ses_1")
         assert (len(msgs), msgs[0].tool_calls) == (1, ())
         apr = _must(await db_mod.SqliteToolAuditRepository(db).get_approval("apr_1"))

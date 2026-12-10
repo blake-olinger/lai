@@ -81,9 +81,13 @@ class _RecordingAnalytics:
         self.events.append(event)
 
     async def get_report(
-        self, window_hours: int = 24, *, now: datetime | None = None
+        self,
+        window_hours: int = 24,
+        *,
+        now: datetime | None = None,
+        tenant_id: str | None = None,
     ) -> AnalyticsReport:
-        del now
+        del now, tenant_id
         return AnalyticsReport(
             window_hours=window_hours,
             total_requests=0,

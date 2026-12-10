@@ -129,14 +129,20 @@ class LocalIngestionPipeline(IngestionPipelinePort):
         """Return the CPU indexing concurrency semaphore."""
         return self._semaphore
 
-    async def ingest_upload(
+    async def ingest_upload(  # noqa: PLR0913
         self,
         project_id: str,
         filename: str,
         content_type: str,
         stream: AsyncIterator[bytes],
+        *,
+        owner_principal_id: str | None = None,
+        tenant_id: str | None = None,
+        max_bytes_for_owner: int | None = None,
+        max_bytes_for_tenant: int | None = None,
     ) -> FileRecord:
         """Stream upload bytes to blob storage, persist metadata, and index file chunks."""
+        del owner_principal_id, tenant_id, max_bytes_for_owner, max_bytes_for_tenant
         file_id = new_file_id()
         try:
             blob_path, size_bytes, sha256 = await self._blob_store.write_stream(

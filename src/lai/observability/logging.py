@@ -34,6 +34,7 @@ _REQUEST_ID_VAR: ContextVar[str | None] = ContextVar("lai_request_id", default=N
 _JOB_ID_VAR: ContextVar[str | None] = ContextVar("lai_job_id", default=None)
 _SESSION_ID_VAR: ContextVar[str | None] = ContextVar("lai_session_id", default=None)
 _PROJECT_ID_VAR: ContextVar[str | None] = ContextVar("lai_project_id", default=None)
+_TENANT_ID_VAR: ContextVar[str | None] = ContextVar("lai_tenant_id", default=None)
 _PRINCIPAL_ID_VAR: ContextVar[str | None] = ContextVar("lai_principal_id", default=None)
 _COMPONENT_VAR: ContextVar[str | None] = ContextVar("lai_component", default=None)
 
@@ -42,6 +43,7 @@ _CONTEXT_VARS: tuple[tuple[str, ContextVar[str | None]], ...] = (
     ("job_id", _JOB_ID_VAR),
     ("session_id", _SESSION_ID_VAR),
     ("project_id", _PROJECT_ID_VAR),
+    ("tenant_id", _TENANT_ID_VAR),
     ("principal_id", _PRINCIPAL_ID_VAR),
     ("component", _COMPONENT_VAR),
 )
@@ -72,6 +74,14 @@ def bind_request_id(request_id: str | None) -> Generator[None]:
         reset_request_id(token)
 
 
+def set_request_principal_context(
+    tenant_id: str | None,
+    principal_id: str | None,
+) -> tuple[Token[str | None], Token[str | None]]:
+    """Bind tenant_id and principal_id into the active request logging context."""
+    return (_TENANT_ID_VAR.set(tenant_id), _PRINCIPAL_ID_VAR.set(principal_id))
+
+
 @contextmanager
 def bind_log_context(  # noqa: PLR0913
     *,
@@ -79,6 +89,7 @@ def bind_log_context(  # noqa: PLR0913
     job_id: str | _UnsetType | None = _UNSET,
     session_id: str | _UnsetType | None = _UNSET,
     project_id: str | _UnsetType | None = _UNSET,
+    tenant_id: str | _UnsetType | None = _UNSET,
     principal_id: str | _UnsetType | None = _UNSET,
     component: str | _UnsetType | None = _UNSET,
 ) -> Generator[None]:
@@ -88,6 +99,7 @@ def bind_log_context(  # noqa: PLR0913
         (_JOB_ID_VAR, job_id),
         (_SESSION_ID_VAR, session_id),
         (_PROJECT_ID_VAR, project_id),
+        (_TENANT_ID_VAR, tenant_id),
         (_PRINCIPAL_ID_VAR, principal_id),
         (_COMPONENT_VAR, component),
     )
@@ -95,6 +107,10 @@ def bind_log_context(  # noqa: PLR0913
     for var, value in updates:
         if not isinstance(value, _UnsetType):
             tokens.append((var, var.set(value)))
+    if isinstance(tenant_id, _UnsetType):
+        tokens.append((_TENANT_ID_VAR, _TENANT_ID_VAR.set(_TENANT_ID_VAR.get())))
+    if isinstance(principal_id, _UnsetType):
+        tokens.append((_PRINCIPAL_ID_VAR, _PRINCIPAL_ID_VAR.set(_PRINCIPAL_ID_VAR.get())))
     try:
         yield
     finally:

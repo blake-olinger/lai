@@ -6,7 +6,7 @@ import json
 from typing import TYPE_CHECKING, cast
 
 from lai.db._codecs import clamp_limit, clamp_offset, format_dt, parse_dt
-from lai.domain.errors import ValidationFailedError
+from lai.domain.errors import PayloadTooLargeError, ValidationFailedError
 from lai.domain.files import (
     CodeFileSummary,
     FileChunk,
@@ -105,6 +105,54 @@ def _row_to_chunk(row: aiosqlite.Row) -> FileChunk:
     )
 
 
+_UPSERT_FILE_SQL = """
+    INSERT INTO files (
+        id, project_id, filename, content_type, size_bytes, sha256,
+        blob_path, kind, status, token_count, chunk_count,
+        log_summary_json, code_summary_json, error_message,
+        created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+        filename = excluded.filename,
+        content_type = excluded.content_type,
+        size_bytes = excluded.size_bytes,
+        sha256 = excluded.sha256,
+        blob_path = excluded.blob_path,
+        kind = excluded.kind,
+        status = excluded.status,
+        token_count = excluded.token_count,
+        chunk_count = excluded.chunk_count,
+        log_summary_json = excluded.log_summary_json,
+        code_summary_json = excluded.code_summary_json,
+        error_message = excluded.error_message,
+        updated_at = excluded.updated_at;
+"""
+
+
+def _file_upsert_params(record: FileRecord) -> tuple[object, ...]:
+    """Build ordered SQL parameter tuple for upserting a FileRecord row."""
+    log_json = record.log_summary.model_dump_json() if record.log_summary is not None else None
+    code_json = record.code_summary.model_dump_json() if record.code_summary is not None else None
+    return (
+        record.id,
+        record.project_id,
+        record.filename,
+        record.content_type,
+        record.size_bytes,
+        record.sha256,
+        record.blob_path,
+        record.kind.value,
+        record.status.value,
+        record.token_count,
+        record.chunk_count,
+        log_json,
+        code_json,
+        record.error_message,
+        format_dt(record.created_at),
+        format_dt(record.updated_at),
+    )
+
+
 class SqliteFileRepository(FileRepositoryPort):
     """SQLite persistence and FTS5 search adapter implementing FileRepositoryPort."""
 
@@ -113,52 +161,7 @@ class SqliteFileRepository(FileRepositoryPort):
 
     async def upsert_file(self, record: FileRecord) -> FileRecord:
         """Create or update a file metadata record."""
-        log_json = record.log_summary.model_dump_json() if record.log_summary is not None else None
-        code_json = (
-            record.code_summary.model_dump_json() if record.code_summary is not None else None
-        )
-        await self._db.execute_write(
-            """
-            INSERT INTO files (
-                id, project_id, filename, content_type, size_bytes, sha256,
-                blob_path, kind, status, token_count, chunk_count,
-                log_summary_json, code_summary_json, error_message,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                filename = excluded.filename,
-                content_type = excluded.content_type,
-                size_bytes = excluded.size_bytes,
-                sha256 = excluded.sha256,
-                blob_path = excluded.blob_path,
-                kind = excluded.kind,
-                status = excluded.status,
-                token_count = excluded.token_count,
-                chunk_count = excluded.chunk_count,
-                log_summary_json = excluded.log_summary_json,
-                code_summary_json = excluded.code_summary_json,
-                error_message = excluded.error_message,
-                updated_at = excluded.updated_at;
-            """,
-            (
-                record.id,
-                record.project_id,
-                record.filename,
-                record.content_type,
-                record.size_bytes,
-                record.sha256,
-                record.blob_path,
-                record.kind.value,
-                record.status.value,
-                record.token_count,
-                record.chunk_count,
-                log_json,
-                code_json,
-                record.error_message,
-                format_dt(record.created_at),
-                format_dt(record.updated_at),
-            ),
-        )
+        await self._db.execute_write(_UPSERT_FILE_SQL, _file_upsert_params(record))
         return record
 
     async def get_file(self, file_id: str) -> FileRecord | None:
@@ -332,3 +335,83 @@ class SqliteFileRepository(FileRepositoryPort):
             (owner_principal_id,),
         )
         return int(row["total_bytes"]) if row is not None else 0
+
+    async def sum_bytes_for_tenant(self, tenant_id: str) -> int:
+        """Return total stored file bytes across projects belonging to a tenant."""
+        row = await self._db.fetch_one(
+            """
+            SELECT COALESCE(SUM(f.size_bytes), 0) AS total_bytes
+            FROM files AS f
+            JOIN projects AS p ON p.id = f.project_id
+            WHERE p.tenant_id = ?;
+            """,
+            (tenant_id,),
+        )
+        return int(row["total_bytes"]) if row is not None else 0
+
+    async def create_file_with_quota(
+        self,
+        record: FileRecord,
+        *,
+        owner_principal_id: str,
+        tenant_id: str,
+        max_bytes_for_owner: int | None = None,
+        max_bytes_for_tenant: int | None = None,
+    ) -> FileRecord:
+        """Atomically verify owner and tenant storage quotas before persisting record."""
+        async with self._db.write_transaction() as conn:
+            if max_bytes_for_owner is not None:
+                cursor = await conn.execute(
+                    """
+                    SELECT COALESCE(SUM(f.size_bytes), 0) AS total_bytes
+                    FROM files AS f
+                    JOIN projects AS p ON p.id = f.project_id
+                    WHERE p.owner_principal_id = ?
+                      AND f.id != ?;
+                    """,
+                    (owner_principal_id, record.id),
+                )
+                row = await cursor.fetchone()
+                owner_bytes = int(row["total_bytes"]) if row is not None else 0
+                if (
+                    owner_bytes >= max_bytes_for_owner
+                    or owner_bytes + record.size_bytes > max_bytes_for_owner
+                ):
+                    msg = (
+                        f"Principal {owner_principal_id!r} exceeded storage quota of "
+                        f"{max_bytes_for_owner} bytes."
+                    )
+                    raise PayloadTooLargeError(
+                        msg,
+                        details={"max_storage_bytes_per_principal": str(max_bytes_for_owner)},
+                    )
+            if max_bytes_for_tenant is not None:
+                cursor = await conn.execute(
+                    """
+                    SELECT COALESCE(SUM(f.size_bytes), 0) AS total_bytes
+                    FROM files AS f
+                    JOIN projects AS p ON p.id = f.project_id
+                    WHERE p.tenant_id = ?
+                      AND f.id != ?;
+                    """,
+                    (tenant_id, record.id),
+                )
+                row = await cursor.fetchone()
+                tenant_bytes = int(row["total_bytes"]) if row is not None else 0
+                if (
+                    tenant_bytes >= max_bytes_for_tenant
+                    or tenant_bytes + record.size_bytes > max_bytes_for_tenant
+                ):
+                    msg = (
+                        f"Tenant {tenant_id!r} exceeded storage quota of "
+                        f"{max_bytes_for_tenant} bytes."
+                    )
+                    raise PayloadTooLargeError(
+                        msg,
+                        details={
+                            "max_storage_bytes_per_tenant": str(max_bytes_for_tenant),
+                            "tenant_id": tenant_id,
+                        },
+                    )
+            await conn.execute(_UPSERT_FILE_SQL, _file_upsert_params(record))
+        return record

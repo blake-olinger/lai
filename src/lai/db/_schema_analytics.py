@@ -2,6 +2,31 @@
 
 from __future__ import annotations
 
+USAGE_PRINCIPAL_HOURLY_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS usage_principal_hourly (
+        bucket_hour TEXT NOT NULL,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        principal_id TEXT NOT NULL,
+        oauth_client_id TEXT NOT NULL DEFAULT '',
+        request_count INTEGER NOT NULL DEFAULT 0,
+        error_count INTEGER NOT NULL DEFAULT 0,
+        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (bucket_hour, tenant_id, principal_id, oauth_client_id)
+    );
+    """
+
+USAGE_PRINCIPAL_BUCKET_INDEX_SQL = """
+    CREATE INDEX IF NOT EXISTS idx_usage_principal_bucket
+        ON usage_principal_hourly(bucket_hour DESC);
+    """
+
+USAGE_PRINCIPAL_TENANT_INDEX_SQL = """
+    CREATE INDEX IF NOT EXISTS idx_usage_principal_tenant
+        ON usage_principal_hourly(tenant_id, bucket_hour DESC);
+    """
+
 ANALYTICS_AND_RUNTIME_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS runtime_settings (
@@ -28,23 +53,8 @@ ANALYTICS_AND_RUNTIME_STATEMENTS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_usage_endpoint_bucket
         ON usage_endpoint_hourly(bucket_hour DESC);
     """,
-    """
-    CREATE TABLE IF NOT EXISTS usage_principal_hourly (
-        bucket_hour TEXT NOT NULL,
-        principal_id TEXT NOT NULL,
-        oauth_client_id TEXT NOT NULL DEFAULT '',
-        request_count INTEGER NOT NULL DEFAULT 0,
-        error_count INTEGER NOT NULL DEFAULT 0,
-        prompt_tokens INTEGER NOT NULL DEFAULT 0,
-        completion_tokens INTEGER NOT NULL DEFAULT 0,
-        total_tokens INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (bucket_hour, principal_id, oauth_client_id)
-    );
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_usage_principal_bucket
-        ON usage_principal_hourly(bucket_hour DESC);
-    """,
+    USAGE_PRINCIPAL_HOURLY_TABLE_SQL,
+    USAGE_PRINCIPAL_BUCKET_INDEX_SQL,
     """
     CREATE TABLE IF NOT EXISTS usage_guardrail_hourly (
         bucket_hour TEXT NOT NULL,

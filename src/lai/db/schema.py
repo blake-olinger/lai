@@ -4,18 +4,25 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
-from lai.db._schema_analytics import ANALYTICS_AND_RUNTIME_STATEMENTS
+from lai.db._schema_analytics import (
+    ANALYTICS_AND_RUNTIME_STATEMENTS,
+    USAGE_PRINCIPAL_BUCKET_INDEX_SQL,
+    USAGE_PRINCIPAL_HOURLY_TABLE_SQL,
+    USAGE_PRINCIPAL_TENANT_INDEX_SQL,
+)
 from lai.domain.errors import LaiError
+from lai.domain.tenancy import normalize_oidc_identifier
 
 if TYPE_CHECKING:
     import aiosqlite
 
-CURRENT_SCHEMA_VERSION: Final[int] = 1
+CURRENT_SCHEMA_VERSION: Final[int] = 2
 
 _CLIENT_APPS_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS client_apps (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
         oauth_client_id TEXT NOT NULL,
         allowed_tiers_json TEXT NOT NULL,
         registered_tools_json TEXT NOT NULL DEFAULT '[]',
@@ -32,15 +39,20 @@ _CLIENT_APPS_INDEX_SQL = """
         ON client_apps(revoked_at, created_at DESC);
     """
 
-_CLIENT_APPS_OAUTH_UNIQUE_INDEX_SQL = """
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_client_apps_oauth_client_id_active
-        ON client_apps(oauth_client_id)
+_CLIENT_APPS_TENANT_OAUTH_UNIQUE_INDEX_SQL = """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_client_apps_tenant_oauth_active
+        ON client_apps(tenant_id, oauth_client_id)
         WHERE revoked_at IS NULL;
     """
 
 _PROJECTS_OWNER_INDEX_SQL = """
     CREATE INDEX IF NOT EXISTS idx_projects_owner
         ON projects(owner_principal_id, updated_at DESC, created_at DESC);
+    """
+
+_PROJECTS_TENANT_INDEX_SQL = """
+    CREATE INDEX IF NOT EXISTS idx_projects_tenant
+        ON projects(tenant_id, updated_at DESC, created_at DESC);
     """
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -66,6 +78,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         description TEXT NOT NULL DEFAULT '',
         default_model_profile TEXT NOT NULL,
         owner_principal_id TEXT NOT NULL DEFAULT 'system',
+        tenant_id TEXT NOT NULL DEFAULT 'default',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
     );
@@ -222,6 +235,10 @@ _PROJECTS_MIGRATIONS: tuple[tuple[str, str], ...] = (
         "owner_principal_id",
         "ALTER TABLE projects ADD COLUMN owner_principal_id TEXT NOT NULL DEFAULT 'system';",
     ),
+    (
+        "tenant_id",
+        "ALTER TABLE projects ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default';",
+    ),
 )
 
 _MESSAGES_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -272,8 +289,22 @@ async def _has_client_apps_table_unique_constraint(conn: aiosqlite.Connection) -
     return any(str(row[3]) == "u" for row in rows)
 
 
+async def _normalize_client_apps_oauth_ids(conn: aiosqlite.Connection) -> None:
+    """Lowercase UUID-shaped oauth_client_id values in client_apps without altering non-GUID IDs."""
+    cursor = await conn.execute("SELECT id, oauth_client_id FROM client_apps;")
+    rows = await cursor.fetchall()
+    for row in rows:
+        raw_cid = str(row[1])
+        normalized = normalize_oidc_identifier(raw_cid)
+        if normalized and normalized != raw_cid:
+            await conn.execute(
+                "UPDATE client_apps SET oauth_client_id = ? WHERE id = ?;",
+                (normalized, str(row[0])),
+            )
+
+
 async def _migrate_client_apps_table(conn: aiosqlite.Connection) -> None:
-    """Migrate legacy secret-based or table-wide UNIQUE client_apps tables."""
+    """Migrate legacy secret-based, inline-UNIQUE, or v1 single-tenant client_apps tables."""
     cursor = await conn.execute("PRAGMA table_info(client_apps);")
     rows = await cursor.fetchall()
     existing = {str(row[1]) for row in rows}
@@ -281,40 +312,82 @@ async def _migrate_client_apps_table(conn: aiosqlite.Connection) -> None:
         await conn.execute("DROP TABLE IF EXISTS client_apps;")
         await conn.execute(_CLIENT_APPS_TABLE_SQL)
         await conn.execute(_CLIENT_APPS_INDEX_SQL)
-    elif existing and await _has_client_apps_table_unique_constraint(conn):
-        new_table_sql = _CLIENT_APPS_TABLE_SQL.replace(
-            "IF NOT EXISTS client_apps", "client_apps__new", 1
+    elif existing:
+        if "tenant_id" not in existing:
+            await conn.execute(
+                "ALTER TABLE client_apps ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default';"
+            )
+        if await _has_client_apps_table_unique_constraint(conn):
+            new_table_sql = _CLIENT_APPS_TABLE_SQL.replace(
+                "IF NOT EXISTS client_apps", "client_apps__new", 1
+            )
+            await conn.execute(new_table_sql)
+            await conn.execute(
+                """
+                INSERT INTO client_apps__new (
+                    id, name, tenant_id, oauth_client_id, allowed_tiers_json,
+                    registered_tools_json, allowed_project_ids_json,
+                    created_at, last_used_at, expires_at, revoked_at
+                )
+                SELECT
+                    id, name, tenant_id, oauth_client_id, allowed_tiers_json,
+                    registered_tools_json, allowed_project_ids_json,
+                    created_at, last_used_at, expires_at, revoked_at
+                FROM client_apps;
+                """
+            )
+            await conn.execute("DROP TABLE client_apps;")
+            await conn.execute("ALTER TABLE client_apps__new RENAME TO client_apps;")
+            await conn.execute(_CLIENT_APPS_INDEX_SQL)
+        await conn.execute("DROP INDEX IF EXISTS idx_client_apps_oauth_client_id_active;")
+        await _normalize_client_apps_oauth_ids(conn)
+    await conn.execute("DROP INDEX IF EXISTS idx_client_apps_oauth_client_id_active;")
+    await conn.execute(_CLIENT_APPS_TENANT_OAUTH_UNIQUE_INDEX_SQL)
+
+
+async def _migrate_usage_principal_hourly_table(conn: aiosqlite.Connection) -> None:
+    """Rebuild v1 usage_principal_hourly table atomically to include tenant_id in composite PK."""
+    cursor = await conn.execute("PRAGMA table_info(usage_principal_hourly);")
+    rows = await cursor.fetchall()
+    existing = {str(row[1]) for row in rows}
+    if existing and "tenant_id" not in existing:
+        new_table_sql = USAGE_PRINCIPAL_HOURLY_TABLE_SQL.replace(
+            "IF NOT EXISTS usage_principal_hourly",
+            "usage_principal_hourly__new",
+            1,
         )
         await conn.execute(new_table_sql)
         await conn.execute(
             """
-            INSERT INTO client_apps__new (
-                id, name, oauth_client_id, allowed_tiers_json,
-                registered_tools_json, allowed_project_ids_json,
-                created_at, last_used_at, expires_at, revoked_at
+            INSERT INTO usage_principal_hourly__new (
+                bucket_hour, tenant_id, principal_id, oauth_client_id,
+                request_count, error_count, prompt_tokens, completion_tokens, total_tokens
             )
             SELECT
-                id, name, oauth_client_id, allowed_tiers_json,
-                registered_tools_json, allowed_project_ids_json,
-                created_at, last_used_at, expires_at, revoked_at
-            FROM client_apps;
+                bucket_hour, 'default', principal_id, oauth_client_id,
+                request_count, error_count, prompt_tokens, completion_tokens, total_tokens
+            FROM usage_principal_hourly;
             """
         )
-        await conn.execute("DROP TABLE client_apps;")
-        await conn.execute("ALTER TABLE client_apps__new RENAME TO client_apps;")
-        await conn.execute(_CLIENT_APPS_INDEX_SQL)
-    await conn.execute(_CLIENT_APPS_OAUTH_UNIQUE_INDEX_SQL)
+        await conn.execute("DROP TABLE usage_principal_hourly;")
+        await conn.execute(
+            "ALTER TABLE usage_principal_hourly__new RENAME TO usage_principal_hourly;"
+        )
+        await conn.execute(USAGE_PRINCIPAL_BUCKET_INDEX_SQL)
+    await conn.execute(USAGE_PRINCIPAL_TENANT_INDEX_SQL)
 
 
 async def _migrate_existing_tables(conn: aiosqlite.Connection) -> None:
-    """Apply backward-compatible column migrations to pre-existing SQLite databases."""
+    """Apply backward-compatible column and table migrations to pre-existing SQLite databases."""
     await _migrate_table_columns(conn, "PRAGMA table_info(projects);", _PROJECTS_MIGRATIONS)
     await conn.execute(_PROJECTS_OWNER_INDEX_SQL)
+    await conn.execute(_PROJECTS_TENANT_INDEX_SQL)
     await _migrate_table_columns(conn, "PRAGMA table_info(messages);", _MESSAGES_MIGRATIONS)
     await _migrate_table_columns(
         conn, "PRAGMA table_info(tool_approvals);", _TOOL_APPROVALS_MIGRATIONS
     )
     await _migrate_client_apps_table(conn)
+    await _migrate_usage_principal_hourly_table(conn)
 
 
 async def apply_schema(conn: aiosqlite.Connection) -> None:

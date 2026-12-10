@@ -110,7 +110,7 @@ class _BrokenExecutor(ToolExecutorPort):
         msg = "not used"
         raise NotImplementedError(msg)
 
-    async def submit_client_result(
+    async def submit_client_result(  # noqa: PLR0913
         self,
         approval_id: str,
         client_app_id: str,
@@ -118,8 +118,9 @@ class _BrokenExecutor(ToolExecutorPort):
         *,
         principal_id: str,
         is_admin: bool = False,
+        tenant_id: str | None = None,
     ) -> ToolResult:
-        del approval_id, client_app_id, result, principal_id, is_admin
+        del approval_id, client_app_id, result, principal_id, is_admin, tenant_id
         msg = "not used"
         raise NotImplementedError(msg)
 

@@ -86,6 +86,7 @@ class PromptAuditEntry(StrictModel):
     session_id: str | None = None
     project_id: str | None = None
     principal_id: str | None = None
+    tenant_id: str | None = None
     direction: GuardrailDirection = GuardrailDirection.INGRESS
     verdict: GuardrailVerdict
     provider: str = Field(min_length=1)
@@ -127,6 +128,8 @@ class GuardrailConfig(StrictModel):
     allow_runtime_disable: bool = False
     max_violation_threshold: float = Field(default=0.95, ge=0.0, le=1.0)
     max_logged_prompt_chars: int = Field(default=2000, ge=64)
+    allow_cache_max_entries: int = Field(default=2048, ge=0)
+    max_queued_evaluations: int = Field(default=64, ge=1)
 
     @field_validator("sha256")
     @classmethod

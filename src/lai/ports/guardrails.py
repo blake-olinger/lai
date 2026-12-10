@@ -42,6 +42,7 @@ class GuardrailPipelinePort(Protocol):
         session_id: str | None = None,
         project_id: str | None = None,
         principal_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> GuardrailDecision:
         """Evaluate a prompt or tool output, write a scrubbed audit entry, and enforce policy."""
         ...
@@ -55,6 +56,7 @@ class GuardrailPipelinePort(Protocol):
         session_id: str | None = None,
         project_id: str | None = None,
         principal_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> GuardrailDecision:
         """Evaluate a model response, write a scrubbed audit entry, and enforce output policy."""
         ...

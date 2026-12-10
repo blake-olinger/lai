@@ -60,6 +60,47 @@ def _principal(pid: str, *scopes: ApiScope, oauth_client_id: str | None = None) 
     )
 
 
+class _TenancyRepoStub:
+    def __init__(
+        self,
+        prj: Project,
+        ses: Session,
+        fil: FileRecord,
+        apr: ToolApprovalRecord,
+        state: dict[str, int],
+    ) -> None:
+        self._prj, self._ses, self._fil, self._apr = prj, ses, fil, apr
+        self._state = state
+
+    async def get(self, pid: str) -> Project | None:
+        return self._prj if pid == "prj_a" else None
+
+    async def count_for_owner(self, owner: str) -> int:
+        assert owner == "alice"
+        return self._state["proj_count"]
+
+    async def count_for_tenant(self, tenant_id: str) -> int:
+        assert tenant_id == "default"
+        return self._state["proj_count"]
+
+    async def get_session(self, sid: str) -> Session | None:
+        return self._ses if sid == "ses_a" else None
+
+    async def get_file(self, fid: str) -> FileRecord | None:
+        return self._fil if fid == "fil_a" else None
+
+    async def sum_bytes_for_owner(self, owner: str) -> int:
+        assert owner == "alice"
+        return self._state["used_bytes"]
+
+    async def sum_bytes_for_tenant(self, tenant_id: str) -> int:
+        assert tenant_id == "default"
+        return self._state["used_bytes"]
+
+    async def get_approval(self, aid: str) -> ToolApprovalRecord | None:
+        return self._apr if aid == "apr_a" else None
+
+
 async def test_tenancy_boundaries_and_quota_thresholds() -> None:
     """Kill comparison/detail mutants across _tenancy.py ownership and quota boundaries."""
     alice = _principal("alice", ApiScope.PROJECTS_WRITE)
@@ -94,29 +135,7 @@ async def test_tenancy_boundaries_and_quota_thresholds() -> None:
     )
 
     state = {"proj_count": 1, "used_bytes": 9}
-
-    class _RepoStub:
-        async def get(self, pid: str) -> Project | None:
-            return prj_a if pid == "prj_a" else None
-
-        async def count_for_owner(self, owner: str) -> int:
-            assert owner == "alice"
-            return state["proj_count"]
-
-        async def get_session(self, sid: str) -> Session | None:
-            return ses_a if sid == "ses_a" else None
-
-        async def get_file(self, fid: str) -> FileRecord | None:
-            return fil_a if fid == "fil_a" else None
-
-        async def sum_bytes_for_owner(self, owner: str) -> int:
-            assert owner == "alice"
-            return state["used_bytes"]
-
-        async def get_approval(self, aid: str) -> ToolApprovalRecord | None:
-            return apr_a if aid == "apr_a" else None
-
-    repo = _RepoStub()
+    repo = _TenancyRepoStub(prj_a, ses_a, fil_a, apr_a, state)
     svc = cast(
         "AppServices",
         SimpleNamespace(
@@ -204,8 +223,13 @@ async def test_client_auth_empty_whitespace_and_merge_boundaries() -> None:
     touched: list[str] = []
 
     class _AppRepo:
-        async def get_by_oauth_client_id(self, cid: str) -> ClientAppRecord | None:
-            return app if cid == "cid-1" else None
+        async def get_by_oauth_client_id(
+            self,
+            cid: str,
+            *,
+            tenant_id: str = "default",
+        ) -> ClientAppRecord | None:
+            return app if (cid == "cid-1" and tenant_id == app.tenant_id) else None
 
         async def touch_last_used(self, app_id: str, _ts: datetime) -> None:
             touched.append(app_id)
@@ -247,8 +271,13 @@ async def test_client_auth_empty_whitespace_and_merge_boundaries() -> None:
     revoked = app.model_copy(update={"revoked_at": datetime.now(UTC)})
 
     class _RevokedRepo:
-        async def get_by_oauth_client_id(self, cid: str) -> ClientAppRecord | None:
-            del cid
+        async def get_by_oauth_client_id(
+            self,
+            cid: str,
+            *,
+            tenant_id: str = "default",
+        ) -> ClientAppRecord | None:
+            del cid, tenant_id
             return revoked
 
     svc_rev = cast("AppServices", SimpleNamespace(client_app_repo=_RevokedRepo()))

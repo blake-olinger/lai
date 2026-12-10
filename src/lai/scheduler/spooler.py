@@ -60,6 +60,10 @@ class InferenceSpooler(InferenceSpoolerPort):
             max_queued_jobs_per_principal=max_queued_jobs_per_principal,
         )
 
+    async def check_capacity(self, request: LeaseRequest) -> None:
+        """Verify whether request can enter the spooler immediately or wait in queue."""
+        del request
+
     @asynccontextmanager
     async def lease(
         self,

@@ -36,6 +36,7 @@ class UsageAnalyticsPort(Protocol):
         window_hours: int = 24,
         *,
         now: datetime | None = None,
+        tenant_id: str | None = None,
     ) -> AnalyticsReport:
         """Aggregate usage metrics across the trailing window_hours."""
         ...

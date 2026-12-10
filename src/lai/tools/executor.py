@@ -131,7 +131,7 @@ class GuardedToolExecutor(ToolExecutorPort):
         await self._cas_pending_transition(client_approved)
         return client_approved
 
-    async def submit_client_result(
+    async def submit_client_result(  # noqa: PLR0913
         self,
         approval_id: str,
         client_app_id: str,
@@ -139,8 +139,10 @@ class GuardedToolExecutor(ToolExecutorPort):
         *,
         principal_id: str,
         is_admin: bool = False,
+        tenant_id: str | None = None,
     ) -> ToolResult:
         """Validate, sanitize, guardrail-scan, and consume an approved client tool lease."""
+        del tenant_id
         return await submit_client_tool_result(
             audit_repo=self._audit_repo,
             guardrail_pipeline=self._guardrail_pipeline,

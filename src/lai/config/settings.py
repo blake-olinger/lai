@@ -17,10 +17,18 @@ from pydantic_settings import (
 from lai.config._validators import validate_lai_settings
 from lai.config.profiles import DEFAULT_MODEL_PROFILE_NAME
 from lai.domain.analytics import AnalyticsConfig
+from lai.domain.auth import ApiScope
 from lai.domain.errors import ValidationFailedError
 from lai.domain.guardrails import GuardrailConfig
 from lai.domain.inference import ModelIntegrityConfig, ModelProfile
 from lai.domain.observability import LoggingConfig
+from lai.domain.tenancy import (
+    EdgeMode,
+    OidcTenantConfig,
+    OidcTenantMode,
+    TenantQuotaConfig,
+    normalize_issuer_url,
+)
 from lai.domain.updates import UpdateConfig
 
 if TYPE_CHECKING:
@@ -74,13 +82,19 @@ class LaiSettings(BaseSettings):
     max_projects_per_principal: int = Field(default=10, ge=1)
     max_storage_bytes_per_principal: int = Field(default=1_073_741_824, ge=1)
     max_queued_jobs_per_principal: int = Field(default=4, ge=1)
+    max_projects_per_tenant: int = Field(default=200, ge=1)
+    max_storage_bytes_per_tenant: int = Field(default=10_737_418_240, ge=1)
+    max_queued_jobs_per_tenant: int = Field(default=32, ge=1)
 
     keepalive_interval_seconds: float = Field(default=10.0, gt=0.0)
     json_keepalive_threshold_seconds: float = Field(default=20.0, gt=0.0)
     rate_limit_rpm: int = Field(default=120, ge=1)
+    tenant_rate_limit_rpm: int = Field(default=1200, ge=1)
     ip_rate_limit_rpm: int = Field(default=240, ge=1)
 
+    edge_mode: EdgeMode | None = None
     cf_access_enabled: bool = False
+    cf_access_exempt_loopback: bool = True
     trust_cloudflare_headers: bool = False
     trusted_proxy_cidrs: tuple[str, ...] = ()
     proxy_ip_header: Literal["cf-connecting-ip", "x-forwarded-for", "x-azure-clientip"] = (
@@ -118,6 +132,9 @@ class LaiSettings(BaseSettings):
     oidc_admin_roles: tuple[str, ...] = ()
     oidc_admin_subjects: tuple[str, ...] = ()
     oidc_allow_guest_users: bool = False
+    oidc_tenants: tuple[OidcTenantConfig, ...] = ()
+    allowed_oidc_issuers: tuple[str, ...] = ()
+    allowed_oidc_jwks_urls: tuple[str, ...] = ()
 
     default_model_profile: str = DEFAULT_MODEL_PROFILE_NAME
     custom_profiles: dict[str, ModelProfile] = Field(default_factory=dict)
@@ -137,6 +154,90 @@ class LaiSettings(BaseSettings):
             if legacy:
                 items.append(legacy)
         return tuple(dict.fromkeys(items))
+
+    def uses_legacy_scalar_oidc(self) -> bool:
+        """Return True when OIDC is enabled via legacy scalar fields rather than oidc_tenants."""
+        if self.oidc_tenants:
+            return False
+        normalized_providers = {provider.strip().lower() for provider in self.auth_providers}
+        return self.oidc_enabled or "oidc" in normalized_providers
+
+    def resolved_oidc_tenants(self) -> tuple[OidcTenantConfig, ...]:
+        """Return explicit oidc_tenants or synthesize one legacy default tenant when enabled."""
+        if self.oidc_tenants:
+            return self.oidc_tenants
+        if not self.uses_legacy_scalar_oidc():
+            return ()
+        return (
+            OidcTenantConfig(
+                tenant_id="default",
+                enabled=True,
+                mode=OidcTenantMode.USER,
+                external=False,
+                issuer_url=self.oidc_issuer_url,
+                jwks_url=self.oidc_jwks_url,
+                audiences=self.resolved_oidc_audiences(),
+                allowed_client_ids=self.oidc_allowed_client_ids,
+                allowed_emails=self.oidc_allowed_emails,
+                allowed_domains=self.oidc_allowed_domains,
+                require_email_verified=self.oidc_require_email_verified,
+                allow_guest_users=self.oidc_allow_guest_users,
+                identity_claims=self.oidc_identity_claims,
+                leeway_seconds=self.oidc_leeway_seconds,
+                default_scopes=tuple(ApiScope(scope) for scope in self.oidc_default_scopes),
+                admin_emails=self.oidc_admin_emails,
+                admin_roles=self.oidc_admin_roles,
+                admin_subjects=self.oidc_admin_subjects,
+            ),
+        )
+
+    def resolved_allowed_oidc_issuers(self) -> frozenset[str]:
+        """Return normalized boot-pinned issuers (explicit allowlist or active tenant issuers)."""
+        if self.allowed_oidc_issuers:
+            return frozenset(
+                normalize_issuer_url(url) for url in self.allowed_oidc_issuers if url.strip()
+            )
+        return frozenset(
+            normalize_issuer_url(tenant.issuer_url) for tenant in self.resolved_oidc_tenants()
+        )
+
+    def resolved_allowed_oidc_jwks_urls(self) -> frozenset[str]:
+        """Return normalized boot-pinned JWKS URLs (explicit allowlist or active tenant URLs)."""
+        if self.allowed_oidc_jwks_urls:
+            return frozenset(
+                normalize_issuer_url(url) for url in self.allowed_oidc_jwks_urls if url.strip()
+            )
+        return frozenset(
+            normalize_issuer_url(tenant.jwks_url) for tenant in self.resolved_oidc_tenants()
+        )
+
+    def resolved_admin_emails(self) -> tuple[str, ...]:
+        """Return deduplicated union of legacy and non-external OIDC tenant admin emails."""
+        emails: list[str] = [item.strip() for item in self.oidc_admin_emails if item.strip()]
+        for tenant in self.oidc_tenants:
+            if not tenant.external:
+                emails.extend(item.strip() for item in tenant.admin_emails if item.strip())
+        return tuple(dict.fromkeys(emails))
+
+    def effective_edge_mode(self) -> EdgeMode | None:
+        """Return the configured boot-locked edge_mode, or None when unset."""
+        return self.edge_mode
+
+    def quotas_for_tenant(self, tenant_id: str) -> TenantQuotaConfig:
+        """Return per-tenant quota overrides if configured, else top-level two-tier defaults."""
+        for tenant in self.resolved_oidc_tenants():
+            if tenant.tenant_id == tenant_id and tenant.quotas is not None:
+                return tenant.quotas
+        return TenantQuotaConfig(
+            max_projects_per_user=self.max_projects_per_principal,
+            max_storage_bytes_per_user=self.max_storage_bytes_per_principal,
+            max_queued_jobs_per_user=self.max_queued_jobs_per_principal,
+            rate_limit_rpm_per_user=self.rate_limit_rpm,
+            max_projects_per_tenant=self.max_projects_per_tenant,
+            max_storage_bytes_per_tenant=self.max_storage_bytes_per_tenant,
+            max_queued_jobs_per_tenant=self.max_queued_jobs_per_tenant,
+            rate_limit_rpm_per_tenant=self.tenant_rate_limit_rpm,
+        )
 
     @model_validator(mode="after")
     def _validate_security_constraints(self) -> Self:

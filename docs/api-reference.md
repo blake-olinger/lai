@@ -1165,12 +1165,14 @@ Windowed usage analytics report returned by GET /v1/system/analytics.
 | `guardrails` | [`GuardrailAnalyticsSummary`](#schema-guardrailanalyticssummary) | no | - |
 | `hourly` | array[[`HourlyUsageBucket`](#schema-hourlyusagebucket)] | no | - |
 | `principals` | array[[`PrincipalUsageSummary`](#schema-principalusagesummary)] | no | - |
+| `tenants` | array[[`TenantUsageSummary`](#schema-tenantusagesummary)] | no | - |
 | `total_completion_tokens` | integer | yes | minimum=0.0 |
 | `total_prompt_tokens` | integer | yes | minimum=0.0 |
 | `total_requests` | integer | yes | minimum=0.0 |
 | `total_tokens` | integer | yes | minimum=0.0 |
 | `unique_client_apps` | integer | yes | minimum=0.0 |
 | `unique_principals` | integer | yes | minimum=0.0 |
+| `unique_tenants` | integer | no | default=`0`; minimum=0.0 |
 | `window_hours` | integer | yes | minimum=1.0 |
 
 <a id="schema-apiscope"></a>
@@ -1810,6 +1812,7 @@ Aggregated request, error, and token totals per opaque principal and OAuth clien
 | `principal_id` | string | yes | minLength=1 |
 | `prompt_tokens` | integer | yes | minimum=0.0 |
 | `request_count` | integer | yes | minimum=0.0 |
+| `tenant_id` | string \| null | no | - |
 | `total_tokens` | integer | yes | minimum=0.0 |
 
 <a id="schema-project"></a>
@@ -1825,6 +1828,7 @@ Isolated workspace project containing files, sessions, and indexes.
 | `id` | string | no | - |
 | `name` | string | yes | minLength=1; maxLength=120 |
 | `owner_principal_id` | string | no | default=`'system'`; minLength=1 |
+| `tenant_id` | string | no | default=`'default'`; minLength=1 |
 | `updated_at` | string (date-time) | no | - |
 
 <a id="schema-projectcreaterequest"></a>
@@ -1994,6 +1998,21 @@ Comprehensive runtime health, GPU, guardrail, and spooler telemetry.
 | `recent_alert_count` | integer | yes | minimum=0.0 |
 | `spooler` | [`SpoolerSnapshot`](#schema-spoolersnapshot) | yes | - |
 | `status` | string | yes | enum: `ok`, `degraded` |
+
+<a id="schema-tenantusagesummary"></a>
+### `TenantUsageSummary`
+
+Aggregated request, error, principal, and token totals per tenant.
+
+| Field | Type | Required | Details |
+| --- | --- | --- | --- |
+| `completion_tokens` | integer | yes | minimum=0.0 |
+| `error_count` | integer | yes | minimum=0.0 |
+| `prompt_tokens` | integer | yes | minimum=0.0 |
+| `request_count` | integer | yes | minimum=0.0 |
+| `tenant_id` | string | yes | minLength=1 |
+| `total_tokens` | integer | yes | minimum=0.0 |
+| `unique_principals` | integer | yes | minimum=0.0 |
 
 <a id="schema-testalertrequest"></a>
 ### `TestAlertRequest`

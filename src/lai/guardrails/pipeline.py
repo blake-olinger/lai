@@ -150,8 +150,10 @@ class CompositeGuardrailPipeline(GuardrailPipelinePort):
         session_id: str | None = None,
         project_id: str | None = None,
         principal_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> GuardrailDecision:
         """Evaluate a prompt or tool output, write audit/analytics, and enforce policy."""
+        del tenant_id
         ctx = PromptCheckContext.build(
             prompt,
             max_chars=self._config.max_logged_prompt_chars,
@@ -197,8 +199,10 @@ class CompositeGuardrailPipeline(GuardrailPipelinePort):
         session_id: str | None = None,
         project_id: str | None = None,
         principal_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> GuardrailDecision:
         """Evaluate a model response according to output_mode (BUFFERED, AUDIT_ONLY, or OFF)."""
+        del tenant_id
         ctx = PromptCheckContext.build(
             response,
             max_chars=self._config.max_logged_prompt_chars,

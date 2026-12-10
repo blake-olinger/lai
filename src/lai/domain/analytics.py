@@ -26,6 +26,7 @@ class UsageEvent(StrictModel):
     status_code: int = Field(ge=100, le=599)
     duration_ms: float = Field(ge=0.0)
     principal_id: str | None = None
+    tenant_id: str | None = None
     oauth_client_id: str | None = None
 
 
@@ -34,6 +35,7 @@ class TokenUsageRecord(StrictModel):
 
     timestamp: datetime = Field(default_factory=utc_now)
     principal_id: str = Field(min_length=1)
+    tenant_id: str | None = None
     oauth_client_id: str | None = None
     prompt_tokens: int = Field(default=0, ge=0)
     completion_tokens: int = Field(default=0, ge=0)
@@ -57,9 +59,22 @@ class PrincipalUsageSummary(StrictModel):
     """Aggregated request, error, and token totals per opaque principal and OAuth client app."""
 
     principal_id: str = Field(min_length=1)
+    tenant_id: str | None = None
     oauth_client_id: str | None = None
     request_count: int = Field(ge=0)
     error_count: int = Field(ge=0)
+    prompt_tokens: int = Field(ge=0)
+    completion_tokens: int = Field(ge=0)
+    total_tokens: int = Field(ge=0)
+
+
+class TenantUsageSummary(StrictModel):
+    """Aggregated request, error, principal, and token totals per tenant."""
+
+    tenant_id: str = Field(min_length=1)
+    request_count: int = Field(ge=0)
+    error_count: int = Field(ge=0)
+    unique_principals: int = Field(ge=0)
     prompt_tokens: int = Field(ge=0)
     completion_tokens: int = Field(ge=0)
     total_tokens: int = Field(ge=0)
@@ -129,11 +144,13 @@ class AnalyticsReport(StrictModel):
     error_count: int = Field(ge=0)
     error_rate: float = Field(ge=0.0, le=1.0)
     unique_principals: int = Field(ge=0)
+    unique_tenants: int = Field(default=0, ge=0)
     unique_client_apps: int = Field(ge=0)
     total_prompt_tokens: int = Field(ge=0)
     total_completion_tokens: int = Field(ge=0)
     total_tokens: int = Field(ge=0)
     endpoints: list[EndpointUsageSummary] = Field(default_factory=list)
     principals: list[PrincipalUsageSummary] = Field(default_factory=list)
+    tenants: list[TenantUsageSummary] = Field(default_factory=list)
     hourly: list[HourlyUsageBucket] = Field(default_factory=list)
     guardrails: GuardrailAnalyticsSummary = Field(default_factory=GuardrailAnalyticsSummary)

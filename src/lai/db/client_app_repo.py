@@ -10,6 +10,7 @@ from lai.db._codecs import format_dt, format_opt_dt, parse_dt, parse_opt_dt
 from lai.domain.base import utc_now
 from lai.domain.client_apps import ClientAppRecord
 from lai.domain.errors import ConflictError, NotFoundError
+from lai.domain.tenancy import normalize_oidc_identifier
 from lai.domain.tools import PermissionTier, ToolSpec
 from lai.ports.repositories import ClientAppRepositoryPort
 
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
     from lai.db.connection import SqliteDatabase
 
 _SELECT_COLUMNS = (
-    "id, name, oauth_client_id, allowed_tiers_json, "
+    "id, name, tenant_id, oauth_client_id, allowed_tiers_json, "
     "registered_tools_json, allowed_project_ids_json, "
     "created_at, last_used_at, expires_at, revoked_at"
 )
@@ -35,6 +36,7 @@ def _row_to_client_app(row: aiosqlite.Row) -> ClientAppRecord:
     return ClientAppRecord(
         id=str(row["id"]),
         name=str(row["name"]),
+        tenant_id=str(row["tenant_id"]),
         oauth_client_id=str(row["oauth_client_id"]),
         allowed_tiers=tuple(PermissionTier(item) for item in raw_tiers),
         registered_tools=tuple(ToolSpec.model_validate(item) for item in raw_tools),
@@ -48,13 +50,21 @@ def _row_to_client_app(row: aiosqlite.Row) -> ClientAppRecord:
 
 async def _revoke_expired_duplicates(
     conn: aiosqlite.Connection,
+    tenant_id: str,
     oauth_client_id: str,
     now: datetime,
 ) -> None:
-    """Auto-revoke any expired non-revoked rows for oauth_client_id before re-registration."""
+    """Auto-revoke expired non-revoked rows for (tenant_id, oauth_client_id)."""
+    normalized_cid = normalize_oidc_identifier(oauth_client_id)
     cursor = await conn.execute(
-        "SELECT id, expires_at FROM client_apps WHERE oauth_client_id = ? AND revoked_at IS NULL;",
-        (oauth_client_id,),
+        """
+        SELECT id, expires_at
+        FROM client_apps
+        WHERE tenant_id = ?
+          AND oauth_client_id = ?
+          AND revoked_at IS NULL;
+        """,
+        (tenant_id, normalized_cid),
     )
     rows = await cursor.fetchall()
     revoked_iso = format_dt(now)
@@ -79,19 +89,22 @@ class SqliteClientAppRepository(ClientAppRepositoryPort):
         tools_json = json.dumps([spec.model_dump(mode="json") for spec in record.registered_tools])
         projects_json = json.dumps(list(record.allowed_project_ids))
         async with self._db.write_transaction() as conn:
-            await _revoke_expired_duplicates(conn, record.oauth_client_id, utc_now())
+            await _revoke_expired_duplicates(
+                conn, record.tenant_id, record.oauth_client_id, utc_now()
+            )
             try:
                 await conn.execute(
                     """
                     INSERT INTO client_apps (
-                        id, name, oauth_client_id, allowed_tiers_json,
+                        id, name, tenant_id, oauth_client_id, allowed_tiers_json,
                         registered_tools_json, allowed_project_ids_json,
                         created_at, last_used_at, expires_at, revoked_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         record.id,
                         record.name,
+                        record.tenant_id,
                         record.oauth_client_id,
                         tiers_json,
                         tools_json,
@@ -105,11 +118,14 @@ class SqliteClientAppRepository(ClientAppRepositoryPort):
             except sqlite3.IntegrityError as exc:
                 msg = (
                     "An active client app is already registered for "
-                    f"oauth_client_id {record.oauth_client_id!r}."
+                    f"oauth_client_id {record.oauth_client_id!r} in tenant {record.tenant_id!r}."
                 )
                 raise ConflictError(
                     msg,
-                    details={"oauth_client_id": record.oauth_client_id},
+                    details={
+                        "oauth_client_id": record.oauth_client_id,
+                        "tenant_id": record.tenant_id,
+                    },
                 ) from exc
         return record
 
@@ -151,12 +167,19 @@ class SqliteClientAppRepository(ClientAppRepositoryPort):
         )
         return _row_to_client_app(row) if row is not None else None
 
-    async def get_by_oauth_client_id(self, oauth_client_id: str) -> ClientAppRecord | None:
-        """Fetch the active (or latest revoked) client app bound to an OAuth client ID."""
+    async def get_by_oauth_client_id(
+        self,
+        oauth_client_id: str,
+        *,
+        tenant_id: str = "default",
+    ) -> ClientAppRecord | None:
+        """Fetch the active (or latest revoked) client app bound to (tenant_id, oauth_client_id)."""
+        normalized_cid = normalize_oidc_identifier(oauth_client_id)
         row = await self._db.fetch_one(
-            f"SELECT {_SELECT_COLUMNS} FROM client_apps WHERE oauth_client_id = ? "  # noqa: S608
+            f"SELECT {_SELECT_COLUMNS} FROM client_apps "  # noqa: S608
+            "WHERE tenant_id = ? AND oauth_client_id = ? "
             "ORDER BY (revoked_at IS NOT NULL) ASC, created_at DESC, rowid DESC LIMIT 1;",
-            (oauth_client_id,),
+            (tenant_id, normalized_cid),
         )
         return _row_to_client_app(row) if row is not None else None
 
@@ -164,6 +187,15 @@ class SqliteClientAppRepository(ClientAppRepositoryPort):
         """List all persisted client application records newest first."""
         rows = await self._db.fetch_all(
             f"SELECT {_SELECT_COLUMNS} FROM client_apps ORDER BY created_at DESC, rowid DESC;",  # noqa: S608
+        )
+        return [_row_to_client_app(row) for row in rows]
+
+    async def list_for_tenant(self, tenant_id: str) -> list[ClientAppRecord]:
+        """List persisted client application records scoped to tenant_id newest first."""
+        rows = await self._db.fetch_all(
+            f"SELECT {_SELECT_COLUMNS} FROM client_apps WHERE tenant_id = ? "  # noqa: S608
+            "ORDER BY created_at DESC, rowid DESC;",
+            (tenant_id,),
         )
         return [_row_to_client_app(row) for row in rows]
 

@@ -21,10 +21,17 @@ from lai.observability import (
     bind_log_context,
     configure_observability,
     get_component_logger,
+    set_request_principal_context,
+)
+from lai.observability._process import (
+    RestartBackoffPolicy,
+    kill_async_process_group,
+    terminate_async_process_group,
 )
 from lai.ports import AlertSinkPort
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import Generator
     from pathlib import Path
 
@@ -342,3 +349,78 @@ def test_pre_init_component_logger_routes_to_files_and_alerts(tmp_path: Path) ->
         assert len(rows) == 1
         assert rows[0]["component"] == "pre_init"
         assert rows[0]["event"] == "upstream timed out"
+
+
+def test_tenant_principal_context_auto_reset_and_restart_backoff(tmp_path: Path) -> None:
+    """Verify tenant/principal log context auto-reset, RestartBackoffPolicy, and async helpers."""
+    log_dir = tmp_path / "logs"
+    cfg = LoggingConfig(log_dir=log_dir, level="INFO", json_console=True, enable_file_logs=True)
+    manager = configure_observability(cfg)
+    try:
+        log = get_component_logger("api")
+        log.info("before_ctx")
+        with bind_log_context(request_id="req_outer", component="api"):
+            set_request_principal_context("acme", "oidc:acme:u1")
+            log.info("with_tenant_context")
+            with bind_log_context(job_id="job_inner"):
+                set_request_principal_context("beta", "oidc:beta:u2")
+                log.info("nested_tenant_context")
+            log.info("restored_outer_context")
+        log.info("after_ctx")
+    finally:
+        manager.close()
+        for handler in list(logging.getLogger().handlers):
+            handler.flush()
+            handler.close()
+
+    entries = [
+        json.loads(line)
+        for line in (log_dir / "lai.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert "tenant_id" not in entries[0]
+    assert "principal_id" not in entries[0]
+    assert (entries[1]["tenant_id"], entries[1]["principal_id"]) == ("acme", "oidc:acme:u1")
+    assert (entries[2]["tenant_id"], entries[2]["principal_id"]) == ("beta", "oidc:beta:u2")
+    assert (entries[3]["tenant_id"], entries[3]["principal_id"]) == ("acme", "oidc:acme:u1")
+    assert "tenant_id" not in entries[4]
+    assert "principal_id" not in entries[4]
+
+    now = 100.0
+    policy = RestartBackoffPolicy(
+        window_seconds=60.0,
+        max_restarts=5,
+        base_delay_seconds=1.0,
+        max_delay_seconds=10.0,
+        clock=lambda: now,
+    )
+    assert [policy.record_crash() for _ in range(6)] == [1.0, 2.0, 4.0, 8.0, 10.0, None]
+    now = 160.0
+    assert policy.record_crash() == 1.0
+    policy.reset()
+    assert policy.record_crash() == 1.0
+    assert RestartBackoffPolicy(max_restarts=0).record_crash() is None
+
+    with pytest.raises(ValueError, match="must be"):
+        RestartBackoffPolicy(window_seconds=0.0)
+    with pytest.raises(ValueError, match="must be"):
+        RestartBackoffPolicy(max_restarts=-1)
+    with pytest.raises(ValueError, match="must be"):
+        RestartBackoffPolicy(base_delay_seconds=-0.1)
+    with pytest.raises(ValueError, match="must be"):
+        RestartBackoffPolicy(base_delay_seconds=5.0, max_delay_seconds=4.0)
+
+    called: list[str] = []
+
+    class _FakeAsyncProc:
+        pid = -1
+
+        def terminate(self) -> None:
+            called.append("term")
+
+        def kill(self) -> None:
+            called.append("kill")
+
+    proc = cast("asyncio.subprocess.Process", _FakeAsyncProc())
+    terminate_async_process_group(proc)
+    kill_async_process_group(proc)
+    assert called == ["term", "kill"]

@@ -31,6 +31,7 @@ CRITICAL_MUTATION_TARGETS: tuple[str, ...] = (
     "src/lai/orchestrator/windower.py",
     # High-risk domain, security, guardrail, tool dispatch, updates, and API modules
     "src/lai/domain/auth.py",
+    "src/lai/domain/tenancy.py",
     "src/lai/security/cloudflare.py",
     "src/lai/security/oidc_provider.py",
     "src/lai/security/api_key_provider.py",
@@ -46,6 +47,7 @@ CRITICAL_MUTATION_TARGETS: tuple[str, ...] = (
     "src/lai/api/_tenancy.py",
     "src/lai/api/_client_auth.py",
     "src/lai/config/_validators.py",
+    "src/lai/config/_oidc_validators.py",
     "src/lai/updates/sources.py",
     "src/lai/updates/coordinator.py",
 )
@@ -65,6 +67,7 @@ FULL_MUTATION_TARGETS: tuple[str, ...] = (
     "src/lai/orchestrator/_resume.py",
     "src/lai/orchestrator/aggregator.py",
     "src/lai/db/backup.py",
+    "src/lai/db/connection.py",
     "src/lai/db/project_repo.py",
     "src/lai/db/tool_repo.py",
     "src/lai/db/client_app_repo.py",

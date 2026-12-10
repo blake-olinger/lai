@@ -8,6 +8,7 @@ from lai.domain.analytics import (
     EndpointUsageSummary,
     HourlyUsageBucket,
     PrincipalUsageSummary,
+    TenantUsageSummary,
     TokenUsageRecord,
     UsageEvent,
 )
@@ -45,6 +46,18 @@ from lai.domain.observability import (
     SmtpAlertConfig,
     SmtpTlsMode,
 )
+from lai.domain.tenancy import (
+    EdgeMode,
+    OidcTenantConfig,
+    OidcTenantMode,
+    TenantQuotaConfig,
+    canonical_jwks_url_allowed,
+    normalize_issuer_url,
+    normalize_oidc_identifier,
+    validate_end_user_id,
+    validate_oidc_runtime_update,
+    validate_tenant_id,
+)
 
 __all__ = [
     "AlertCategory",
@@ -62,6 +75,7 @@ __all__ = [
     "ClientToolDispatchError",
     "ConflictError",
     "CreatedApiKey",
+    "EdgeMode",
     "EndpointUsageSummary",
     "GuardrailBlockMode",
     "GuardrailBlockedError",
@@ -71,6 +85,8 @@ __all__ = [
     "HourlyUsageBucket",
     "InferenceToolCall",
     "LoggingConfig",
+    "OidcTenantConfig",
+    "OidcTenantMode",
     "PrincipalUsageSummary",
     "PromptAuditEntry",
     "RequestCredentials",
@@ -78,7 +94,15 @@ __all__ = [
     "SmtpAlertConfig",
     "SmtpTlsMode",
     "StorageFailureError",
+    "TenantQuotaConfig",
+    "TenantUsageSummary",
     "TokenUsageRecord",
     "UsageEvent",
+    "canonical_jwks_url_allowed",
     "expand_scopes",
+    "normalize_issuer_url",
+    "normalize_oidc_identifier",
+    "validate_end_user_id",
+    "validate_oidc_runtime_update",
+    "validate_tenant_id",
 ]
