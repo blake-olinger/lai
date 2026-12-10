@@ -199,6 +199,10 @@ async def build_app_services(
             boot_guardrails_config=boot_guardrails_config,
             boot_smtp_host=boot_smtp_host,
             boot_smtp_port=boot_smtp_port,
+            boot_allowed_oidc_issuers=boot_allowed_oidc_issuers,
+            boot_allowed_oidc_jwks_urls=boot_allowed_oidc_jwks_urls,
+            boot_oidc_tenants=boot_oidc_tenants,
+            boot_edge_mode=boot_edge_mode,
         )
         logging_cfg = _resolve_logging_config(settings)
         reconfigure_observability_alerting(

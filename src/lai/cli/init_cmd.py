@@ -14,6 +14,7 @@ from lai.config.profiles import DEFAULT_MODEL_PROFILE_NAME
 from lai.config.settings import load_yaml_mapping
 from lai.db import SqliteDatabase
 from lai.domain.errors import LaiError
+from lai.domain.tenancy import EdgeMode
 
 _POSIX_DIR_MODE = 0o700
 _POSIX_FILE_MODE = 0o600
@@ -100,6 +101,7 @@ def _build_initial_config_payload(
     return {
         "host": host,
         "port": port,
+        "edge_mode": EdgeMode.LOOPBACK_ONLY.value,
         "llama_host": "127.0.0.1",
         "llama_port": 8081,
         "data_dir": str(data_dir),

@@ -232,6 +232,89 @@ def test_cli_apps_create_list_revoke_and_errors(tmp_path: Path) -> None:
     assert res_missing.exit_code == 1
 
 
+def test_cli_apps_tenant_id_create_list_filter_and_validation(tmp_path: Path) -> None:
+    """Verify `lai apps create --tenant-id` and `lai apps list --tenant-id` filtering."""
+    runner = CliRunner()
+    db_path = tmp_path / "tenant_apps.db"
+
+    res_bad_tid = runner.invoke(
+        cli_app,
+        [
+            "apps",
+            "create",
+            "--db-path",
+            str(db_path),
+            "--name",
+            "bad-tenant",
+            "--oauth-client-id",
+            "cid-shared",
+            "--tenant-id",
+            "Bad:Tenant",
+        ],
+    )
+    assert res_bad_tid.exit_code == 1
+    assert "validation_failed" in res_bad_tid.output
+
+    # Same oauth_client_id can be registered cleanly under two separate tenants
+    res_t1 = runner.invoke(
+        cli_app,
+        [
+            "apps",
+            "create",
+            "--db-path",
+            str(db_path),
+            "--name",
+            "bff-test",
+            "--oauth-client-id",
+            "AAAAAAAA-BBBB-4444-8888-CCCCCCCCCCCC",
+            "--tenant-id",
+            "acme-test",
+        ],
+    )
+    assert res_t1.exit_code == 0, res_t1.output
+    assert "tenant_id=acme-test" in res_t1.output
+    assert "oauth_client_id=aaaaaaaa-bbbb-4444-8888-cccccccccccc" in res_t1.output
+
+    res_t2 = runner.invoke(
+        cli_app,
+        [
+            "apps",
+            "create",
+            "--db-path",
+            str(db_path),
+            "--name",
+            "bff-prod",
+            "--oauth-client-id",
+            "AAAAAAAA-BBBB-4444-8888-CCCCCCCCCCCC",
+            "--tenant-id",
+            "acme-prod",
+        ],
+    )
+    assert res_t2.exit_code == 0, res_t2.output
+    assert "tenant_id=acme-prod" in res_t2.output
+
+    res_all = runner.invoke(cli_app, ["apps", "list", "--db-path", str(db_path)])
+    assert res_all.exit_code == 0
+    all_lines = res_all.output.strip().splitlines()
+    assert len(all_lines) == 2
+    assert any("\tacme-test\tbff-test\t" in row for row in all_lines)
+    assert any("\tacme-prod\tbff-prod\t" in row for row in all_lines)
+
+    res_prod = runner.invoke(
+        cli_app, ["apps", "list", "--db-path", str(db_path), "--tenant-id", "acme-prod"]
+    )
+    assert res_prod.exit_code == 0
+    prod_lines = res_prod.output.strip().splitlines()
+    assert len(prod_lines) == 1
+    assert "\tacme-prod\tbff-prod\t" in prod_lines[0]
+
+    res_none = runner.invoke(
+        cli_app, ["apps", "list", "--db-path", str(db_path), "--tenant-id", "unknown-tenant"]
+    )
+    assert res_none.exit_code == 0
+    assert "No client apps found." in res_none.output
+
+
 async def test_admin_client_apps_router_and_schemas(tmp_path: Path) -> None:
     """Admin `/v1/client-apps` router enforces ADMIN scope, binds oauth_client_id, and revokes."""
     data_dir = tmp_path / "data"

@@ -35,6 +35,7 @@ async def _create_app_async(  # noqa: PLR0913
     name: str,
     *,
     oauth_client_id: str,
+    tenant_id: str = "default",
     tiers: tuple[PermissionTier, ...],
     project_ids: tuple[str, ...],
     registered_tools: tuple[ToolSpec, ...],
@@ -44,6 +45,7 @@ async def _create_app_async(  # noqa: PLR0913
     record = build_client_app(
         name=name,
         oauth_client_id=oauth_client_id,
+        tenant_id=tenant_id,
         allowed_tiers=tiers,
         registered_tools=registered_tools,
         allowed_project_ids=project_ids,
@@ -83,8 +85,14 @@ async def _update_app_async(  # noqa: PLR0913
         return await repo.update(updated)
 
 
-async def _list_apps_async(db_path: Path) -> list[ClientAppRecord]:
+async def _list_apps_async(
+    db_path: Path,
+    *,
+    tenant_id: str | None = None,
+) -> list[ClientAppRecord]:
     async with open_client_app_repo(db_path) as repo:
+        if tenant_id is not None:
+            return await repo.list_for_tenant(tenant_id)
         return await repo.list_all()
 
 
@@ -102,6 +110,10 @@ def create_app(  # noqa: PLR0913, PLR0917
         str,
         typer.Option("--oauth-client-id", help="OIDC client ID bound to this application."),
     ],
+    tenant_id: Annotated[
+        str,
+        typer.Option("--tenant-id", help="OIDC tenant ID owning this client application."),
+    ] = "default",
     tier: Annotated[
         list[PermissionTier] | None,
         typer.Option("--tier", "-t", help="Allowed tool permission tier (repeatable)."),
@@ -145,6 +157,7 @@ def create_app(  # noqa: PLR0913, PLR0917
                 target_db,
                 name,
                 oauth_client_id=oauth_client_id,
+                tenant_id=tenant_id,
                 tiers=effective_tiers,
                 project_ids=effective_projects,
                 registered_tools=loaded_tools,
@@ -238,6 +251,10 @@ def update_app_command(  # noqa: PLR0913, PLR0917
 
 @apps_app.command("list")
 def list_apps(
+    tenant_id: Annotated[
+        str | None,
+        typer.Option("--tenant-id", help="Optional OIDC tenant ID filter."),
+    ] = None,
     config: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Optional YAML configuration path."),
@@ -250,7 +267,7 @@ def list_apps(
     """List registered client applications and their bound OIDC client IDs."""
     settings = resolve_settings(config)
     target_db = resolve_db_path(settings, db_path)
-    records = asyncio.run(_list_apps_async(target_db))
+    records = asyncio.run(_list_apps_async(target_db, tenant_id=tenant_id))
 
     if not records:
         typer.echo("No client apps found.")
@@ -267,8 +284,9 @@ def list_apps(
         tier_csv = ",".join(item.value for item in record.allowed_tiers)
         projects_csv = ",".join(record.allowed_project_ids) or "*"
         typer.echo(
-            f"{record.id}\t{record.name}\t{record.oauth_client_id}\t{status_label}"
-            f"\t[{tier_csv}]\t[{projects_csv}]\ttools={len(record.registered_tools)}"
+            f"{record.id}\t{record.tenant_id}\t{record.name}\t{record.oauth_client_id}"
+            f"\t{status_label}\t[{tier_csv}]\t[{projects_csv}]"
+            f"\ttools={len(record.registered_tools)}"
         )
 
 

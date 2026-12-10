@@ -13,6 +13,7 @@ from lai.api._runtime_config import (
     build_limits_response,
     build_oidc_response,
     build_updates_response,
+    delete_oidc_tenant,
     reload_config_sections,
     update_alerting_config,
     update_analytics_config,
@@ -21,8 +22,10 @@ from lai.api._runtime_config import (
     update_limits_config,
     update_oidc_config,
     update_updates_config,
+    upsert_oidc_tenant,
 )
 from lai.api.deps import AppServices, get_services, require_scope_dep
+from lai.api.schemas.common import DeleteResponse
 from lai.api.schemas.system_config import (
     AlertingConfigResponse,
     AnalyticsConfigResponse,
@@ -30,6 +33,7 @@ from lai.api.schemas.system_config import (
     GuardrailsPolicyConfigResponse,
     LimitsRuntimeConfigResponse,
     OidcRuntimeConfigResponse,
+    OidcTenantRuntimeResponse,
     ScopedConfigReloadRequest,
     ScopedConfigReloadResponse,
     TestAlertRequest,
@@ -42,6 +46,7 @@ from lai.api.schemas.system_config import (
     UpdateOidcConfigRequest,
     UpdatesRuntimeConfigResponse,
     UpdateUpdatesConfigRequest,
+    UpsertOidcTenantRequest,
 )
 from lai.domain.analytics import AnalyticsReport
 from lai.domain.auth import ApiScope, AuthPrincipal
@@ -152,8 +157,11 @@ async def get_oidc_runtime_config(
     _principal: Annotated[AuthPrincipal, Depends(require_scope_dep(ApiScope.ADMIN))],
     services: Annotated[AppServices, Depends(get_services)],
 ) -> OidcRuntimeConfigResponse:
-    """Return live OIDC audiences, allowlists, admin emails, scopes, and leeway."""
-    return build_oidc_response(services.settings)
+    """Return live OIDC tenants, boot-allowed issuers, and legacy scalar settings."""
+    return build_oidc_response(
+        services.settings,
+        boot_allowed_oidc_issuers=services.boot_allowed_oidc_issuers,
+    )
 
 
 @router.patch("/config/oidc", response_model=OidcRuntimeConfigResponse)
@@ -162,8 +170,29 @@ async def patch_oidc_runtime_config(
     _principal: Annotated[AuthPrincipal, Depends(require_scope_dep(ApiScope.ADMIN))],
     services: Annotated[AppServices, Depends(get_services)],
 ) -> OidcRuntimeConfigResponse:
-    """Hot-swap OIDC authorization policy in place while preserving cached JWKS."""
+    """Hot-swap multi-tenant oidc_tenants or legacy OIDC policy preserving cached JWKS."""
     return await update_oidc_config(services, body)
+
+
+@router.put("/config/oidc/tenants/{tenant_id}", response_model=OidcTenantRuntimeResponse)
+async def put_oidc_tenant_config(
+    tenant_id: str,
+    body: UpsertOidcTenantRequest,
+    _principal: Annotated[AuthPrincipal, Depends(require_scope_dep(ApiScope.ADMIN))],
+    services: Annotated[AppServices, Depends(get_services)],
+) -> OidcTenantRuntimeResponse:
+    """Surgically upsert, update, or suspend one OIDC tenant without touching siblings."""
+    return await upsert_oidc_tenant(services, tenant_id, body)
+
+
+@router.delete("/config/oidc/tenants/{tenant_id}", response_model=DeleteResponse)
+async def delete_oidc_tenant_config(
+    tenant_id: str,
+    _principal: Annotated[AuthPrincipal, Depends(require_scope_dep(ApiScope.ADMIN))],
+    services: Annotated[AppServices, Depends(get_services)],
+) -> DeleteResponse:
+    """Surgically remove one configured OIDC tenant while preserving sibling tenants."""
+    return await delete_oidc_tenant(services, tenant_id)
 
 
 @router.get("/config/cors", response_model=CorsRuntimeConfigResponse)

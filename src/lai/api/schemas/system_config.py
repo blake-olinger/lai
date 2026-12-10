@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from lai.domain.auth import ApiScope
 from lai.domain.base import StrictModel
 from lai.domain.guardrails import GuardrailBlockMode, GuardrailOutputMode
 from lai.domain.observability import (
@@ -13,6 +14,13 @@ from lai.domain.observability import (
     AlertSeverity,
     AlertSinkDeliveryResult,
     SmtpTlsMode,
+)
+from lai.domain.tenancy import (
+    DEFAULT_OIDC_SCOPES,
+    EdgeMode,
+    OidcTenantConfig,
+    OidcTenantMode,
+    TenantQuotaConfig,
 )
 
 ProxyIpHeader = Literal["cf-connecting-ip", "x-forwarded-for", "x-azure-clientip"]
@@ -115,12 +123,101 @@ class UpdateAnalyticsConfigRequest(StrictModel):
     retention_days: int | None = Field(default=None, ge=1, le=3650)
 
 
+class OidcTenantRuntimeResponse(StrictModel):
+    """Live per-tenant OIDC verification, scope mapping, and quota configuration."""
+
+    tenant_id: str = Field(min_length=1, max_length=64)
+    enabled: bool = True
+    preset: Literal["google"] | None = None
+    mode: OidcTenantMode = OidcTenantMode.USER
+    external: bool = False
+    issuer_url: str
+    jwks_url: str
+    audiences: list[str] = Field(default_factory=list)
+    allowed_client_ids: list[str] = Field(default_factory=list)
+    allowed_subjects: list[str] = Field(default_factory=list)
+    allowed_emails: list[str] = Field(default_factory=list)
+    allowed_domains: list[str] = Field(default_factory=list)
+    require_email_verified: bool = True
+    allow_guest_users: bool = False
+    identity_claims: list[str] = Field(default_factory=list)
+    leeway_seconds: float = Field(ge=0.0, le=300.0)
+    algorithms: list[str] = Field(default_factory=list)
+    default_scopes: list[ApiScope] = Field(default_factory=list)
+    role_scopes: dict[str, list[ApiScope]] = Field(default_factory=dict)
+    admin_emails: list[str] = Field(default_factory=list)
+    admin_roles: list[str] = Field(default_factory=list)
+    admin_subjects: list[str] = Field(default_factory=list)
+    quotas: TenantQuotaConfig | None = None
+
+    @classmethod
+    def from_config(cls, tenant: OidcTenantConfig) -> OidcTenantRuntimeResponse:
+        """Build an API response DTO from a domain OidcTenantConfig."""
+        return cls(
+            tenant_id=tenant.tenant_id,
+            enabled=tenant.enabled,
+            preset=tenant.preset,
+            mode=tenant.mode,
+            external=tenant.external,
+            issuer_url=tenant.issuer_url,
+            jwks_url=tenant.jwks_url,
+            audiences=list(tenant.audiences),
+            allowed_client_ids=list(tenant.allowed_client_ids),
+            allowed_subjects=list(tenant.allowed_subjects),
+            allowed_emails=list(tenant.allowed_emails),
+            allowed_domains=list(tenant.allowed_domains),
+            require_email_verified=tenant.require_email_verified,
+            allow_guest_users=tenant.allow_guest_users,
+            identity_claims=list(tenant.identity_claims),
+            leeway_seconds=tenant.leeway_seconds,
+            algorithms=list(tenant.algorithms),
+            default_scopes=list(tenant.default_scopes),
+            role_scopes={role: list(scopes) for role, scopes in tenant.role_scopes.items()},
+            admin_emails=list(tenant.admin_emails),
+            admin_roles=list(tenant.admin_roles),
+            admin_subjects=list(tenant.admin_subjects),
+            quotas=tenant.quotas,
+        )
+
+
+class UpsertOidcTenantRequest(StrictModel):
+    """Single-tenant OIDC configuration payload for full-list PATCH or surgical PUT."""
+
+    tenant_id: str = Field(min_length=1, max_length=64)
+    enabled: bool = True
+    preset: Literal["google"] | None = None
+    mode: OidcTenantMode = OidcTenantMode.USER
+    external: bool = False
+    issuer_url: str = ""
+    jwks_url: str = ""
+    audiences: list[str] = Field(min_length=1)
+    allowed_client_ids: list[str] = Field(default_factory=list)
+    allowed_subjects: list[str] = Field(default_factory=list)
+    allowed_emails: list[str] = Field(default_factory=list)
+    allowed_domains: list[str] = Field(default_factory=list)
+    require_email_verified: bool = True
+    allow_guest_users: bool = False
+    identity_claims: list[str] = Field(
+        default_factory=lambda: ["email", "preferred_username", "upn"]
+    )
+    leeway_seconds: float = Field(default=30.0, ge=0.0, le=300.0)
+    algorithms: list[str] = Field(default_factory=lambda: ["RS256", "ES256"])
+    default_scopes: list[ApiScope] = Field(default_factory=lambda: list(DEFAULT_OIDC_SCOPES))
+    role_scopes: dict[str, list[ApiScope]] = Field(default_factory=dict)
+    admin_emails: list[str] = Field(default_factory=list)
+    admin_roles: list[str] = Field(default_factory=list)
+    admin_subjects: list[str] = Field(default_factory=list)
+    quotas: TenantQuotaConfig | None = None
+
+
 class OidcRuntimeConfigResponse(StrictModel):
     """Live OIDC authorization policy settings."""
 
     enabled: bool
     issuer_url: str
     jwks_url: str
+    allowed_oidc_issuers: list[str] = Field(default_factory=list)
+    oidc_tenants: list[OidcTenantRuntimeResponse] = Field(default_factory=list)
     oidc_audiences: list[str] = Field(default_factory=list)
     oidc_allowed_client_ids: list[str] = Field(default_factory=list)
     oidc_allowed_emails: list[str] = Field(default_factory=list)
@@ -136,8 +233,9 @@ class OidcRuntimeConfigResponse(StrictModel):
 
 
 class UpdateOidcConfigRequest(StrictModel):
-    """Partial live update for OIDC audiences, client IDs, allowlists, roles, scopes, and leeway."""
+    """Partial live update for multi-tenant oidc_tenants or legacy scalar OIDC policy."""
 
+    oidc_tenants: list[UpsertOidcTenantRequest] | None = None
     oidc_audiences: list[str] | None = None
     oidc_allowed_client_ids: list[str] | None = None
     oidc_allowed_emails: list[str] | None = None
@@ -168,14 +266,19 @@ class UpdateCorsConfigRequest(StrictModel):
 
 
 class LimitsRuntimeConfigResponse(StrictModel):
-    """Live rate limits, per-principal quotas, proxy trust, upload limits, keepalive, and logs."""
+    """Live rate limits, two-tier quotas, edge mode, proxy trust, upload limits, and logs."""
 
+    edge_mode: EdgeMode | None = None
     rate_limit_rpm: int = Field(ge=1)
+    tenant_rate_limit_rpm: int = Field(ge=1)
     ip_rate_limit_rpm: int = Field(ge=1)
     max_projects_per_principal: int = Field(ge=1)
     max_storage_bytes_per_principal: int = Field(ge=1)
+    max_projects_per_tenant: int = Field(ge=1)
+    max_storage_bytes_per_tenant: int = Field(ge=1)
     max_queued_jobs: int = Field(ge=1)
     max_queued_jobs_per_principal: int = Field(ge=1)
+    max_queued_jobs_per_tenant: int = Field(ge=1)
     max_upload_bytes: int = Field(ge=1)
     keepalive_interval_seconds: float = Field(gt=0.0)
     json_keepalive_threshold_seconds: float = Field(gt=0.0)
@@ -186,14 +289,18 @@ class LimitsRuntimeConfigResponse(StrictModel):
 
 
 class UpdateLimitsConfigRequest(StrictModel):
-    """Partial live update for limits, quotas, proxy trust, keepalive, and log level."""
+    """Partial live update for limits, two-tier quotas, proxy trust, keepalive, and log level."""
 
     rate_limit_rpm: int | None = Field(default=None, ge=1)
+    tenant_rate_limit_rpm: int | None = Field(default=None, ge=1)
     ip_rate_limit_rpm: int | None = Field(default=None, ge=1)
     max_projects_per_principal: int | None = Field(default=None, ge=1)
     max_storage_bytes_per_principal: int | None = Field(default=None, ge=1)
+    max_projects_per_tenant: int | None = Field(default=None, ge=1)
+    max_storage_bytes_per_tenant: int | None = Field(default=None, ge=1)
     max_queued_jobs: int | None = Field(default=None, ge=1)
     max_queued_jobs_per_principal: int | None = Field(default=None, ge=1)
+    max_queued_jobs_per_tenant: int | None = Field(default=None, ge=1)
     max_upload_bytes: int | None = Field(default=None, ge=1)
     keepalive_interval_seconds: float | None = Field(default=None, gt=0.0)
     json_keepalive_threshold_seconds: float | None = Field(default=None, gt=0.0)

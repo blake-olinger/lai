@@ -39,11 +39,15 @@ OIDC_RELOAD_KEYS: tuple[str, ...] = (
 )
 LIMITS_RELOAD_KEYS: tuple[str, ...] = (
     "rate_limit_rpm",
+    "tenant_rate_limit_rpm",
     "ip_rate_limit_rpm",
     "max_projects_per_principal",
     "max_storage_bytes_per_principal",
+    "max_projects_per_tenant",
+    "max_storage_bytes_per_tenant",
     "max_queued_jobs",
     "max_queued_jobs_per_principal",
+    "max_queued_jobs_per_tenant",
     "max_upload_bytes",
     "keepalive_interval_seconds",
     "json_keepalive_threshold_seconds",
@@ -78,6 +82,9 @@ def _copy_analytics(data: dict[str, object], fresh: LaiSettings) -> None:
 def _copy_oidc(data: dict[str, object], fresh: LaiSettings) -> None:
     for key in OIDC_RELOAD_KEYS:
         data[key] = getattr(fresh, key)
+    data["oidc_tenants"] = [tenant.model_dump() for tenant in fresh.oidc_tenants]
+    data["oidc_issuer_url"] = fresh.oidc_issuer_url
+    data["oidc_jwks_url"] = fresh.oidc_jwks_url
 
 
 def _copy_cors(data: dict[str, object], fresh: LaiSettings) -> None:
@@ -88,6 +95,8 @@ def _copy_cors(data: dict[str, object], fresh: LaiSettings) -> None:
 def _copy_limits(data: dict[str, object], fresh: LaiSettings) -> None:
     for key in LIMITS_RELOAD_KEYS:
         data[key] = getattr(fresh, key)
+    if data.get("edge_mode") is not None:
+        data["edge_mode"] = fresh.edge_mode
     cur_log = dict(cast("dict[str, object]", data["logging"]))
     cur_log["level"] = fresh.logging.level if fresh.logging.level != "INFO" else fresh.log_level
     data["logging"] = cur_log
@@ -116,6 +125,15 @@ _SECTION_COPIERS: dict[ReloadSection, Callable[[dict[str, object], LaiSettings],
 }
 
 
+def overlay_section_from_fresh_settings(
+    data: dict[str, object],
+    fresh: LaiSettings,
+    section: ReloadSection,
+) -> None:
+    """Overlay only the requested section from freshly loaded settings onto a settings dict."""
+    _SECTION_COPIERS[section](data, fresh)
+
+
 def copy_section_from_fresh_settings(
     current: LaiSettings,
     fresh: LaiSettings,
@@ -123,5 +141,5 @@ def copy_section_from_fresh_settings(
 ) -> LaiSettings:
     """Overlay only the requested section from freshly loaded YAML/env settings onto current."""
     data = current.model_dump()
-    _SECTION_COPIERS[section](data, fresh)
+    overlay_section_from_fresh_settings(data, fresh, section)
     return validate_candidate_settings(data)

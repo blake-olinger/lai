@@ -20,14 +20,21 @@ from lai.api._runtime_config_apply import (
     build_oidc_response,
     build_updates_response,
 )
-from lai.api._runtime_config_reload import copy_section_from_fresh_settings
+from lai.api._runtime_config_oidc import (
+    delete_oidc_tenant,
+    resolve_oidc_boot_locks,
+    update_oidc_config,
+    upsert_oidc_tenant,
+)
+from lai.api._runtime_config_reload import overlay_section_from_fresh_settings
 from lai.api._runtime_config_sections import (
     clear_smtp_password_if_target_changed,
+    enforce_edge_mode_boot_lock,
     enforce_guardrail_boot_lock,
+    enforce_oidc_boot_lock,
     extract_nonsecret_section_payload,
     validate_candidate_settings,
     validate_log_level_name,
-    validate_scopes_list,
 )
 from lai.api.schemas.system_config import (
     ALL_RELOAD_SECTIONS,
@@ -36,7 +43,6 @@ from lai.api.schemas.system_config import (
     CorsRuntimeConfigResponse,
     GuardrailsPolicyConfigResponse,
     LimitsRuntimeConfigResponse,
-    OidcRuntimeConfigResponse,
     ReloadSection,
     ScopedConfigReloadResponse,
     UpdateAlertingConfigRequest,
@@ -44,7 +50,6 @@ from lai.api.schemas.system_config import (
     UpdateCorsConfigRequest,
     UpdateGuardrailsPolicyRequest,
     UpdateLimitsConfigRequest,
-    UpdateOidcConfigRequest,
     UpdatesRuntimeConfigResponse,
     UpdateUpdatesConfigRequest,
 )
@@ -64,6 +69,7 @@ __all__ = [
     "build_limits_response",
     "build_oidc_response",
     "build_updates_response",
+    "delete_oidc_tenant",
     "reload_config_sections",
     "update_alerting_config",
     "update_analytics_config",
@@ -72,6 +78,7 @@ __all__ = [
     "update_limits_config",
     "update_oidc_config",
     "update_updates_config",
+    "upsert_oidc_tenant",
 ]
 
 _logger = get_component_logger("api.runtime_config")
@@ -161,44 +168,6 @@ async def update_analytics_config(
     )
 
 
-async def update_oidc_config(
-    services: AppServices,
-    body: UpdateOidcConfigRequest,
-) -> OidcRuntimeConfigResponse:
-    """Validate, live-swap OIDC policy preserving cached JWKS, and persist."""
-    data = services.settings.model_dump()
-    for list_field in (
-        "oidc_audiences",
-        "oidc_allowed_client_ids",
-        "oidc_allowed_emails",
-        "oidc_allowed_domains",
-        "oidc_admin_emails",
-        "oidc_admin_roles",
-        "oidc_admin_subjects",
-        "oidc_identity_claims",
-    ):
-        val = getattr(body, list_field)
-        if val is not None:
-            data[list_field] = list(val)
-    if body.oidc_audiences is not None:
-        data["oidc_audience"] = None
-    if body.oidc_default_scopes is not None:
-        data["oidc_default_scopes"] = list(validate_scopes_list(body.oidc_default_scopes))
-    for scalar_field in (
-        "oidc_require_email_verified",
-        "oidc_allow_guest_users",
-        "oidc_leeway_seconds",
-    ):
-        val = getattr(body, scalar_field)
-        if val is not None:
-            data[scalar_field] = val
-    services.settings = validate_candidate_settings(data)
-    apply_live_oidc(services)
-    await _persist_section(services, "oidc")
-    _logger.info("runtime_config_updated", section="oidc")
-    return build_oidc_response(services.settings)
-
-
 async def update_cors_config(
     services: AppServices,
     body: UpdateCorsConfigRequest,
@@ -220,15 +189,19 @@ async def update_limits_config(
     services: AppServices,
     body: UpdateLimitsConfigRequest,
 ) -> LimitsRuntimeConfigResponse:
-    """Validate, live-swap limits/quotas preserving active buckets/queues, and persist."""
+    """Validate, enforce edge_mode boot lock, live-swap limits/quotas, and persist."""
     data = services.settings.model_dump()
     for field_name in (
         "rate_limit_rpm",
+        "tenant_rate_limit_rpm",
         "ip_rate_limit_rpm",
         "max_projects_per_principal",
         "max_storage_bytes_per_principal",
+        "max_projects_per_tenant",
+        "max_storage_bytes_per_tenant",
         "max_queued_jobs",
         "max_queued_jobs_per_principal",
+        "max_queued_jobs_per_tenant",
         "max_upload_bytes",
         "keepalive_interval_seconds",
         "json_keepalive_threshold_seconds",
@@ -246,6 +219,7 @@ async def update_limits_config(
         log_data = dict(cast("dict[str, object]", data["logging"]))
         log_data["level"] = normalized_level
         data["logging"] = log_data
+    enforce_edge_mode_boot_lock(services.boot_edge_mode, services.settings, data)
     services.settings = validate_candidate_settings(data)
     apply_live_limits(services)
     await _persist_section(services, "limits")
@@ -307,6 +281,23 @@ async def update_updates_config(
     return build_updates_response(services.settings)
 
 
+def _enforce_reload_boot_locks(
+    services: AppServices,
+    ordered: Sequence[ReloadSection],
+    candidate_data: dict[str, object],
+) -> None:
+    if "limits" in ordered:
+        enforce_edge_mode_boot_lock(services.boot_edge_mode, services.settings, candidate_data)
+    if "oidc" in ordered:
+        boot_issuers, boot_jwks, boot_tenants = resolve_oidc_boot_locks(services)
+        enforce_oidc_boot_lock(
+            boot_allowed_issuers=boot_issuers,
+            boot_allowed_jwks_urls=boot_jwks,
+            boot_tenants=boot_tenants,
+            candidate_data=candidate_data,
+        )
+
+
 async def reload_config_sections(
     services: AppServices,
     sections: Sequence[ReloadSection],
@@ -314,9 +305,11 @@ async def reload_config_sections(
     """Reload ONLY requested sections from YAML/env, clearing their SQLite overrides."""
     fresh_settings = load_settings(services.config_path)
     ordered = list(dict.fromkeys(sections))
-    candidate = services.settings
+    candidate_data = services.settings.model_dump()
     for section in ordered:
-        candidate = copy_section_from_fresh_settings(candidate, fresh_settings, section)
+        overlay_section_from_fresh_settings(candidate_data, fresh_settings, section)
+    _enforce_reload_boot_locks(services, ordered, candidate_data)
+    candidate = validate_candidate_settings(candidate_data)
     if "limits" in ordered:
         validate_log_level_name(candidate.log_level)
     if "guardrails" in ordered:

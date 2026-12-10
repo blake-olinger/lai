@@ -1029,6 +1029,16 @@
         "title": "DeleteResponse",
         "type": "object"
       },
+      "EdgeMode": {
+        "description": "Boot-locked network ingress topology governing proxy trust invariants.",
+        "enum": [
+          "cloudflare_tunnel",
+          "reverse_proxy",
+          "loopback_only"
+        ],
+        "title": "EdgeMode",
+        "type": "string"
+      },
       "EndpointUsageSummary": {
         "additionalProperties": false,
         "description": "Aggregated request volume, status class breakdown, and latency per route template.",
@@ -1790,8 +1800,18 @@
       },
       "LimitsRuntimeConfigResponse": {
         "additionalProperties": false,
-        "description": "Live rate limits, per-principal quotas, proxy trust, upload limits, keepalive, and logs.",
+        "description": "Live rate limits, two-tier quotas, edge mode, proxy trust, upload limits, and logs.",
         "properties": {
+          "edge_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EdgeMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "ip_rate_limit_rpm": {
             "minimum": 1.0,
             "title": "Ip Rate Limit Rpm",
@@ -1816,6 +1836,11 @@
             "title": "Max Projects Per Principal",
             "type": "integer"
           },
+          "max_projects_per_tenant": {
+            "minimum": 1.0,
+            "title": "Max Projects Per Tenant",
+            "type": "integer"
+          },
           "max_queued_jobs": {
             "minimum": 1.0,
             "title": "Max Queued Jobs",
@@ -1826,9 +1851,19 @@
             "title": "Max Queued Jobs Per Principal",
             "type": "integer"
           },
+          "max_queued_jobs_per_tenant": {
+            "minimum": 1.0,
+            "title": "Max Queued Jobs Per Tenant",
+            "type": "integer"
+          },
           "max_storage_bytes_per_principal": {
             "minimum": 1.0,
             "title": "Max Storage Bytes Per Principal",
+            "type": "integer"
+          },
+          "max_storage_bytes_per_tenant": {
+            "minimum": 1.0,
+            "title": "Max Storage Bytes Per Tenant",
             "type": "integer"
           },
           "max_upload_bytes": {
@@ -1850,6 +1885,11 @@
             "title": "Rate Limit Rpm",
             "type": "integer"
           },
+          "tenant_rate_limit_rpm": {
+            "minimum": 1.0,
+            "title": "Tenant Rate Limit Rpm",
+            "type": "integer"
+          },
           "trust_cloudflare_headers": {
             "title": "Trust Cloudflare Headers",
             "type": "boolean"
@@ -1864,11 +1904,15 @@
         },
         "required": [
           "rate_limit_rpm",
+          "tenant_rate_limit_rpm",
           "ip_rate_limit_rpm",
           "max_projects_per_principal",
           "max_storage_bytes_per_principal",
+          "max_projects_per_tenant",
+          "max_storage_bytes_per_tenant",
           "max_queued_jobs",
           "max_queued_jobs_per_principal",
+          "max_queued_jobs_per_tenant",
           "max_upload_bytes",
           "keepalive_interval_seconds",
           "json_keepalive_threshold_seconds",
@@ -2074,6 +2118,13 @@
         "additionalProperties": false,
         "description": "Live OIDC authorization policy settings.",
         "properties": {
+          "allowed_oidc_issuers": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Oidc Issuers",
+            "type": "array"
+          },
           "enabled": {
             "title": "Enabled",
             "type": "boolean"
@@ -2163,6 +2214,13 @@
           "oidc_require_email_verified": {
             "title": "Oidc Require Email Verified",
             "type": "boolean"
+          },
+          "oidc_tenants": {
+            "items": {
+              "$ref": "#/components/schemas/OidcTenantRuntimeResponse"
+            },
+            "title": "Oidc Tenants",
+            "type": "array"
           }
         },
         "required": [
@@ -2173,6 +2231,183 @@
           "oidc_leeway_seconds"
         ],
         "title": "OidcRuntimeConfigResponse",
+        "type": "object"
+      },
+      "OidcTenantMode": {
+        "description": "Authentication mode for a configured OIDC tenant.",
+        "enum": [
+          "user",
+          "spn",
+          "hybrid"
+        ],
+        "title": "OidcTenantMode",
+        "type": "string"
+      },
+      "OidcTenantRuntimeResponse": {
+        "additionalProperties": false,
+        "description": "Live per-tenant OIDC verification, scope mapping, and quota configuration.",
+        "properties": {
+          "admin_emails": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Admin Emails",
+            "type": "array"
+          },
+          "admin_roles": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Admin Roles",
+            "type": "array"
+          },
+          "admin_subjects": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Admin Subjects",
+            "type": "array"
+          },
+          "algorithms": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Algorithms",
+            "type": "array"
+          },
+          "allow_guest_users": {
+            "default": false,
+            "title": "Allow Guest Users",
+            "type": "boolean"
+          },
+          "allowed_client_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Client Ids",
+            "type": "array"
+          },
+          "allowed_domains": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Domains",
+            "type": "array"
+          },
+          "allowed_emails": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Emails",
+            "type": "array"
+          },
+          "allowed_subjects": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Subjects",
+            "type": "array"
+          },
+          "audiences": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Audiences",
+            "type": "array"
+          },
+          "default_scopes": {
+            "items": {
+              "$ref": "#/components/schemas/ApiScope"
+            },
+            "title": "Default Scopes",
+            "type": "array"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "external": {
+            "default": false,
+            "title": "External",
+            "type": "boolean"
+          },
+          "identity_claims": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Identity Claims",
+            "type": "array"
+          },
+          "issuer_url": {
+            "title": "Issuer Url",
+            "type": "string"
+          },
+          "jwks_url": {
+            "title": "Jwks Url",
+            "type": "string"
+          },
+          "leeway_seconds": {
+            "maximum": 300.0,
+            "minimum": 0.0,
+            "title": "Leeway Seconds",
+            "type": "number"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/OidcTenantMode",
+            "default": "user"
+          },
+          "preset": {
+            "anyOf": [
+              {
+                "const": "google",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preset"
+          },
+          "quotas": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TenantQuotaConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "require_email_verified": {
+            "default": true,
+            "title": "Require Email Verified",
+            "type": "boolean"
+          },
+          "role_scopes": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/ApiScope"
+              },
+              "type": "array"
+            },
+            "title": "Role Scopes",
+            "type": "object"
+          },
+          "tenant_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Tenant Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tenant_id",
+          "issuer_url",
+          "jwks_url",
+          "leeway_seconds"
+        ],
+        "title": "OidcTenantRuntimeResponse",
         "type": "object"
       },
       "OpenAIChatChoice": {
@@ -3376,6 +3611,62 @@
         "title": "SystemStatusResponse",
         "type": "object"
       },
+      "TenantQuotaConfig": {
+        "additionalProperties": false,
+        "description": "Per-tenant two-tier quota defaults and ceilings.",
+        "properties": {
+          "max_projects_per_tenant": {
+            "default": 200,
+            "minimum": 1.0,
+            "title": "Max Projects Per Tenant",
+            "type": "integer"
+          },
+          "max_projects_per_user": {
+            "default": 10,
+            "minimum": 1.0,
+            "title": "Max Projects Per User",
+            "type": "integer"
+          },
+          "max_queued_jobs_per_tenant": {
+            "default": 32,
+            "minimum": 1.0,
+            "title": "Max Queued Jobs Per Tenant",
+            "type": "integer"
+          },
+          "max_queued_jobs_per_user": {
+            "default": 4,
+            "minimum": 1.0,
+            "title": "Max Queued Jobs Per User",
+            "type": "integer"
+          },
+          "max_storage_bytes_per_tenant": {
+            "default": 10737418240,
+            "minimum": 1.0,
+            "title": "Max Storage Bytes Per Tenant",
+            "type": "integer"
+          },
+          "max_storage_bytes_per_user": {
+            "default": 1073741824,
+            "minimum": 1.0,
+            "title": "Max Storage Bytes Per User",
+            "type": "integer"
+          },
+          "rate_limit_rpm_per_tenant": {
+            "default": 1200,
+            "minimum": 1.0,
+            "title": "Rate Limit Rpm Per Tenant",
+            "type": "integer"
+          },
+          "rate_limit_rpm_per_user": {
+            "default": 120,
+            "minimum": 1.0,
+            "title": "Rate Limit Rpm Per User",
+            "type": "integer"
+          }
+        },
+        "title": "TenantQuotaConfig",
+        "type": "object"
+      },
       "TenantUsageSummary": {
         "additionalProperties": false,
         "description": "Aggregated request, error, principal, and token totals per tenant.",
@@ -4343,7 +4634,7 @@
       },
       "UpdateLimitsConfigRequest": {
         "additionalProperties": false,
-        "description": "Partial live update for limits, quotas, proxy trust, keepalive, and log level.",
+        "description": "Partial live update for limits, two-tier quotas, proxy trust, keepalive, and log level.",
         "properties": {
           "ip_rate_limit_rpm": {
             "anyOf": [
@@ -4404,6 +4695,18 @@
             ],
             "title": "Max Projects Per Principal"
           },
+          "max_projects_per_tenant": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Projects Per Tenant"
+          },
           "max_queued_jobs": {
             "anyOf": [
               {
@@ -4428,6 +4731,18 @@
             ],
             "title": "Max Queued Jobs Per Principal"
           },
+          "max_queued_jobs_per_tenant": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Queued Jobs Per Tenant"
+          },
           "max_storage_bytes_per_principal": {
             "anyOf": [
               {
@@ -4439,6 +4754,18 @@
               }
             ],
             "title": "Max Storage Bytes Per Principal"
+          },
+          "max_storage_bytes_per_tenant": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Storage Bytes Per Tenant"
           },
           "max_upload_bytes": {
             "anyOf": [
@@ -4480,6 +4807,18 @@
             ],
             "title": "Rate Limit Rpm"
           },
+          "tenant_rate_limit_rpm": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant Rate Limit Rpm"
+          },
           "trust_cloudflare_headers": {
             "anyOf": [
               {
@@ -4511,7 +4850,7 @@
       },
       "UpdateOidcConfigRequest": {
         "additionalProperties": false,
-        "description": "Partial live update for OIDC audiences, client IDs, allowlists, roles, scopes, and leeway.",
+        "description": "Partial live update for multi-tenant oidc_tenants or legacy scalar OIDC policy.",
         "properties": {
           "oidc_admin_emails": {
             "anyOf": [
@@ -4673,6 +5012,20 @@
               }
             ],
             "title": "Oidc Require Email Verified"
+          },
+          "oidc_tenants": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/UpsertOidcTenantRequest"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oidc Tenants"
           }
         },
         "title": "UpdateOidcConfigRequest",
@@ -4832,6 +5185,175 @@
           "allow_prerelease"
         ],
         "title": "UpdatesRuntimeConfigResponse",
+        "type": "object"
+      },
+      "UpsertOidcTenantRequest": {
+        "additionalProperties": false,
+        "description": "Single-tenant OIDC configuration payload for full-list PATCH or surgical PUT.",
+        "properties": {
+          "admin_emails": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Admin Emails",
+            "type": "array"
+          },
+          "admin_roles": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Admin Roles",
+            "type": "array"
+          },
+          "admin_subjects": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Admin Subjects",
+            "type": "array"
+          },
+          "algorithms": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Algorithms",
+            "type": "array"
+          },
+          "allow_guest_users": {
+            "default": false,
+            "title": "Allow Guest Users",
+            "type": "boolean"
+          },
+          "allowed_client_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Client Ids",
+            "type": "array"
+          },
+          "allowed_domains": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Domains",
+            "type": "array"
+          },
+          "allowed_emails": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Emails",
+            "type": "array"
+          },
+          "allowed_subjects": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Subjects",
+            "type": "array"
+          },
+          "audiences": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Audiences",
+            "type": "array"
+          },
+          "default_scopes": {
+            "items": {
+              "$ref": "#/components/schemas/ApiScope"
+            },
+            "title": "Default Scopes",
+            "type": "array"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "external": {
+            "default": false,
+            "title": "External",
+            "type": "boolean"
+          },
+          "identity_claims": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Identity Claims",
+            "type": "array"
+          },
+          "issuer_url": {
+            "default": "",
+            "title": "Issuer Url",
+            "type": "string"
+          },
+          "jwks_url": {
+            "default": "",
+            "title": "Jwks Url",
+            "type": "string"
+          },
+          "leeway_seconds": {
+            "default": 30.0,
+            "maximum": 300.0,
+            "minimum": 0.0,
+            "title": "Leeway Seconds",
+            "type": "number"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/OidcTenantMode",
+            "default": "user"
+          },
+          "preset": {
+            "anyOf": [
+              {
+                "const": "google",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preset"
+          },
+          "quotas": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TenantQuotaConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "require_email_verified": {
+            "default": true,
+            "title": "Require Email Verified",
+            "type": "boolean"
+          },
+          "role_scopes": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/ApiScope"
+              },
+              "type": "array"
+            },
+            "title": "Role Scopes",
+            "type": "object"
+          },
+          "tenant_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Tenant Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tenant_id",
+          "audiences"
+        ],
+        "title": "UpsertOidcTenantRequest",
         "type": "object"
       },
       "ValidationError": {
@@ -6544,7 +7066,7 @@
     },
     "/v1/system/config/oidc": {
       "get": {
-        "description": "Return live OIDC audiences, allowlists, admin emails, scopes, and leeway.",
+        "description": "Return live OIDC tenants, boot-allowed issuers, and legacy scalar settings.",
         "operationId": "get_oidc_runtime_config_v1_system_config_oidc_get",
         "responses": {
           "200": {
@@ -6564,7 +7086,7 @@
         ]
       },
       "patch": {
-        "description": "Hot-swap OIDC authorization policy in place while preserving cached JWKS.",
+        "description": "Hot-swap multi-tenant oidc_tenants or legacy OIDC policy preserving cached JWKS.",
         "operationId": "patch_oidc_runtime_config_v1_system_config_oidc_patch",
         "requestBody": {
           "content": {
@@ -6599,6 +7121,100 @@
           }
         },
         "summary": "Patch Oidc Runtime Config",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/v1/system/config/oidc/tenants/{tenant_id}": {
+      "delete": {
+        "description": "Surgically remove one configured OIDC tenant while preserving sibling tenants.",
+        "operationId": "delete_oidc_tenant_config_v1_system_config_oidc_tenants__tenant_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "title": "Tenant Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Oidc Tenant Config",
+        "tags": [
+          "system"
+        ]
+      },
+      "put": {
+        "description": "Surgically upsert, update, or suspend one OIDC tenant without touching siblings.",
+        "operationId": "put_oidc_tenant_config_v1_system_config_oidc_tenants__tenant_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "title": "Tenant Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertOidcTenantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcTenantRuntimeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Oidc Tenant Config",
         "tags": [
           "system"
         ]

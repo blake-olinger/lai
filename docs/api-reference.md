@@ -838,12 +838,16 @@ Hot-swap limits, quotas, and log level in place without dropping buckets or queu
 | `keepalive_interval_seconds` | number \| null | no | - |
 | `log_level` | string \| null | no | - |
 | `max_projects_per_principal` | integer \| null | no | - |
+| `max_projects_per_tenant` | integer \| null | no | - |
 | `max_queued_jobs` | integer \| null | no | - |
 | `max_queued_jobs_per_principal` | integer \| null | no | - |
+| `max_queued_jobs_per_tenant` | integer \| null | no | - |
 | `max_storage_bytes_per_principal` | integer \| null | no | - |
+| `max_storage_bytes_per_tenant` | integer \| null | no | - |
 | `max_upload_bytes` | integer \| null | no | - |
 | `proxy_ip_header` | string \| null | no | - |
 | `rate_limit_rpm` | integer \| null | no | - |
+| `tenant_rate_limit_rpm` | integer \| null | no | - |
 | `trust_cloudflare_headers` | boolean \| null | no | - |
 | `trusted_proxy_cidrs` | array[string] \| null | no | - |
 
@@ -858,7 +862,7 @@ Hot-swap limits, quotas, and log level in place without dropping buckets or queu
 
 **Get Oidc Runtime Config**
 
-Return live OIDC audiences, allowlists, admin emails, scopes, and leeway.
+Return live OIDC tenants, boot-allowed issuers, and legacy scalar settings.
 
 **Responses**
 
@@ -870,7 +874,7 @@ Return live OIDC audiences, allowlists, admin emails, scopes, and leeway.
 
 **Patch Oidc Runtime Config**
 
-Hot-swap OIDC authorization policy in place while preserving cached JWKS.
+Hot-swap multi-tenant oidc_tenants or legacy OIDC policy preserving cached JWKS.
 
 **Request Body** (required)
 
@@ -890,12 +894,81 @@ Hot-swap OIDC authorization policy in place while preserving cached JWKS.
 | `oidc_identity_claims` | array[string] \| null | no | - |
 | `oidc_leeway_seconds` | number \| null | no | - |
 | `oidc_require_email_verified` | boolean \| null | no | - |
+| `oidc_tenants` | array[[`UpsertOidcTenantRequest`](#schema-upsertoidctenantrequest)] \| null | no | - |
 
 **Responses**
 
 | Status | Description | Schema |
 | --- | --- | --- |
 | `200` | Successful Response | `application/json`: [`OidcRuntimeConfigResponse`](#schema-oidcruntimeconfigresponse) |
+| `422` | Validation Error | `application/json`: [`HTTPValidationError`](#schema-httpvalidationerror) |
+
+### `DELETE /v1/system/config/oidc/tenants/{tenant_id}`
+
+**Delete Oidc Tenant Config**
+
+Surgically remove one configured OIDC tenant while preserving sibling tenants.
+
+**Parameters**
+
+| Name | In | Required | Type | Details |
+| --- | --- | --- | --- | --- |
+| `tenant_id` | path | yes | string | - |
+
+**Responses**
+
+| Status | Description | Schema |
+| --- | --- | --- |
+| `200` | Successful Response | `application/json`: [`DeleteResponse`](#schema-deleteresponse) |
+| `422` | Validation Error | `application/json`: [`HTTPValidationError`](#schema-httpvalidationerror) |
+
+### `PUT /v1/system/config/oidc/tenants/{tenant_id}`
+
+**Put Oidc Tenant Config**
+
+Surgically upsert, update, or suspend one OIDC tenant without touching siblings.
+
+**Parameters**
+
+| Name | In | Required | Type | Details |
+| --- | --- | --- | --- | --- |
+| `tenant_id` | path | yes | string | - |
+
+**Request Body** (required)
+
+- `application/json`: [`UpsertOidcTenantRequest`](#schema-upsertoidctenantrequest)
+
+| Field | Type | Required | Details |
+| --- | --- | --- | --- |
+| `admin_emails` | array[string] | no | - |
+| `admin_roles` | array[string] | no | - |
+| `admin_subjects` | array[string] | no | - |
+| `algorithms` | array[string] | no | - |
+| `allow_guest_users` | boolean | no | default=`False` |
+| `allowed_client_ids` | array[string] | no | - |
+| `allowed_domains` | array[string] | no | - |
+| `allowed_emails` | array[string] | no | - |
+| `allowed_subjects` | array[string] | no | - |
+| `audiences` | array[string] | yes | minItems=1 |
+| `default_scopes` | array[[`ApiScope`](#schema-apiscope)] | no | - |
+| `enabled` | boolean | no | default=`True` |
+| `external` | boolean | no | default=`False` |
+| `identity_claims` | array[string] | no | - |
+| `issuer_url` | string | no | default=`''` |
+| `jwks_url` | string | no | default=`''` |
+| `leeway_seconds` | number | no | default=`30.0`; minimum=0.0; maximum=300.0 |
+| `mode` | [`OidcTenantMode`](#schema-oidctenantmode) | no | default=`'user'` |
+| `preset` | string \| null | no | - |
+| `quotas` | [`TenantQuotaConfig`](#schema-tenantquotaconfig) \| null | no | - |
+| `require_email_verified` | boolean | no | default=`True` |
+| `role_scopes` | object[str, array[[`ApiScope`](#schema-apiscope)]] | no | - |
+| `tenant_id` | string | yes | minLength=1; maxLength=64 |
+
+**Responses**
+
+| Status | Description | Schema |
+| --- | --- | --- |
+| `200` | Successful Response | `application/json`: [`OidcTenantRuntimeResponse`](#schema-oidctenantruntimeresponse) |
 | `422` | Validation Error | `application/json`: [`HTTPValidationError`](#schema-httpvalidationerror) |
 
 ### `POST /v1/system/config/reload`
@@ -1338,6 +1411,13 @@ Confirmation envelope returned by DELETE endpoints.
 | `deleted` | boolean | yes | - |
 | `id` | string | yes | minLength=1 |
 
+<a id="schema-edgemode"></a>
+### `EdgeMode`
+
+Boot-locked network ingress topology governing proxy trust invariants.
+
+**Enum values**: `cloudflare_tunnel`, `reverse_proxy`, `loopback_only`
+
 <a id="schema-endpointusagesummary"></a>
 ### `EndpointUsageSummary`
 
@@ -1591,21 +1671,26 @@ Priority order for inference spooler scheduling (lower runs first).
 <a id="schema-limitsruntimeconfigresponse"></a>
 ### `LimitsRuntimeConfigResponse`
 
-Live rate limits, per-principal quotas, proxy trust, upload limits, keepalive, and logs.
+Live rate limits, two-tier quotas, edge mode, proxy trust, upload limits, and logs.
 
 | Field | Type | Required | Details |
 | --- | --- | --- | --- |
+| `edge_mode` | [`EdgeMode`](#schema-edgemode) \| null | no | - |
 | `ip_rate_limit_rpm` | integer | yes | minimum=1.0 |
 | `json_keepalive_threshold_seconds` | number | yes | exclusiveMinimum=0.0 |
 | `keepalive_interval_seconds` | number | yes | exclusiveMinimum=0.0 |
 | `log_level` | string | yes | - |
 | `max_projects_per_principal` | integer | yes | minimum=1.0 |
+| `max_projects_per_tenant` | integer | yes | minimum=1.0 |
 | `max_queued_jobs` | integer | yes | minimum=1.0 |
 | `max_queued_jobs_per_principal` | integer | yes | minimum=1.0 |
+| `max_queued_jobs_per_tenant` | integer | yes | minimum=1.0 |
 | `max_storage_bytes_per_principal` | integer | yes | minimum=1.0 |
+| `max_storage_bytes_per_tenant` | integer | yes | minimum=1.0 |
 | `max_upload_bytes` | integer | yes | minimum=1.0 |
 | `proxy_ip_header` | string | yes | enum: `cf-connecting-ip`, `x-forwarded-for`, `x-azure-clientip` |
 | `rate_limit_rpm` | integer | yes | minimum=1.0 |
+| `tenant_rate_limit_rpm` | integer | yes | minimum=1.0 |
 | `trust_cloudflare_headers` | boolean | yes | - |
 | `trusted_proxy_cidrs` | array[string] | no | - |
 
@@ -1665,6 +1750,7 @@ Live OIDC authorization policy settings.
 
 | Field | Type | Required | Details |
 | --- | --- | --- | --- |
+| `allowed_oidc_issuers` | array[string] | no | - |
 | `enabled` | boolean | yes | - |
 | `issuer_url` | string | yes | - |
 | `jwks_url` | string | yes | - |
@@ -1680,6 +1766,45 @@ Live OIDC authorization policy settings.
 | `oidc_identity_claims` | array[string] | no | - |
 | `oidc_leeway_seconds` | number | yes | minimum=0.0; maximum=300.0 |
 | `oidc_require_email_verified` | boolean | yes | - |
+| `oidc_tenants` | array[[`OidcTenantRuntimeResponse`](#schema-oidctenantruntimeresponse)] | no | - |
+
+<a id="schema-oidctenantmode"></a>
+### `OidcTenantMode`
+
+Authentication mode for a configured OIDC tenant.
+
+**Enum values**: `user`, `spn`, `hybrid`
+
+<a id="schema-oidctenantruntimeresponse"></a>
+### `OidcTenantRuntimeResponse`
+
+Live per-tenant OIDC verification, scope mapping, and quota configuration.
+
+| Field | Type | Required | Details |
+| --- | --- | --- | --- |
+| `admin_emails` | array[string] | no | - |
+| `admin_roles` | array[string] | no | - |
+| `admin_subjects` | array[string] | no | - |
+| `algorithms` | array[string] | no | - |
+| `allow_guest_users` | boolean | no | default=`False` |
+| `allowed_client_ids` | array[string] | no | - |
+| `allowed_domains` | array[string] | no | - |
+| `allowed_emails` | array[string] | no | - |
+| `allowed_subjects` | array[string] | no | - |
+| `audiences` | array[string] | no | - |
+| `default_scopes` | array[[`ApiScope`](#schema-apiscope)] | no | - |
+| `enabled` | boolean | no | default=`True` |
+| `external` | boolean | no | default=`False` |
+| `identity_claims` | array[string] | no | - |
+| `issuer_url` | string | yes | - |
+| `jwks_url` | string | yes | - |
+| `leeway_seconds` | number | yes | minimum=0.0; maximum=300.0 |
+| `mode` | [`OidcTenantMode`](#schema-oidctenantmode) | no | default=`'user'` |
+| `preset` | string \| null | no | - |
+| `quotas` | [`TenantQuotaConfig`](#schema-tenantquotaconfig) \| null | no | - |
+| `require_email_verified` | boolean | no | default=`True` |
+| `role_scopes` | object[str, array[[`ApiScope`](#schema-apiscope)]] | no | - |
+| `tenant_id` | string | yes | minLength=1; maxLength=64 |
 
 <a id="schema-openaichatchoice"></a>
 ### `OpenAIChatChoice`
@@ -2025,6 +2150,22 @@ Comprehensive runtime health, GPU, guardrail, and spooler telemetry.
 | `spooler` | [`SpoolerSnapshot`](#schema-spoolersnapshot) | yes | - |
 | `status` | string | yes | enum: `ok`, `degraded` |
 
+<a id="schema-tenantquotaconfig"></a>
+### `TenantQuotaConfig`
+
+Per-tenant two-tier quota defaults and ceilings.
+
+| Field | Type | Required | Details |
+| --- | --- | --- | --- |
+| `max_projects_per_tenant` | integer | no | default=`200`; minimum=1.0 |
+| `max_projects_per_user` | integer | no | default=`10`; minimum=1.0 |
+| `max_queued_jobs_per_tenant` | integer | no | default=`32`; minimum=1.0 |
+| `max_queued_jobs_per_user` | integer | no | default=`4`; minimum=1.0 |
+| `max_storage_bytes_per_tenant` | integer | no | default=`10737418240`; minimum=1.0 |
+| `max_storage_bytes_per_user` | integer | no | default=`1073741824`; minimum=1.0 |
+| `rate_limit_rpm_per_tenant` | integer | no | default=`1200`; minimum=1.0 |
+| `rate_limit_rpm_per_user` | integer | no | default=`120`; minimum=1.0 |
+
 <a id="schema-tenantusagesummary"></a>
 ### `TenantUsageSummary`
 
@@ -2245,7 +2386,7 @@ Partial live update for guardrail enforcement policy without restarting subproce
 <a id="schema-updatelimitsconfigrequest"></a>
 ### `UpdateLimitsConfigRequest`
 
-Partial live update for limits, quotas, proxy trust, keepalive, and log level.
+Partial live update for limits, two-tier quotas, proxy trust, keepalive, and log level.
 
 | Field | Type | Required | Details |
 | --- | --- | --- | --- |
@@ -2254,19 +2395,23 @@ Partial live update for limits, quotas, proxy trust, keepalive, and log level.
 | `keepalive_interval_seconds` | number \| null | no | - |
 | `log_level` | string \| null | no | - |
 | `max_projects_per_principal` | integer \| null | no | - |
+| `max_projects_per_tenant` | integer \| null | no | - |
 | `max_queued_jobs` | integer \| null | no | - |
 | `max_queued_jobs_per_principal` | integer \| null | no | - |
+| `max_queued_jobs_per_tenant` | integer \| null | no | - |
 | `max_storage_bytes_per_principal` | integer \| null | no | - |
+| `max_storage_bytes_per_tenant` | integer \| null | no | - |
 | `max_upload_bytes` | integer \| null | no | - |
 | `proxy_ip_header` | string \| null | no | - |
 | `rate_limit_rpm` | integer \| null | no | - |
+| `tenant_rate_limit_rpm` | integer \| null | no | - |
 | `trust_cloudflare_headers` | boolean \| null | no | - |
 | `trusted_proxy_cidrs` | array[string] \| null | no | - |
 
 <a id="schema-updateoidcconfigrequest"></a>
 ### `UpdateOidcConfigRequest`
 
-Partial live update for OIDC audiences, client IDs, allowlists, roles, scopes, and leeway.
+Partial live update for multi-tenant oidc_tenants or legacy scalar OIDC policy.
 
 | Field | Type | Required | Details |
 | --- | --- | --- | --- |
@@ -2282,6 +2427,7 @@ Partial live update for OIDC audiences, client IDs, allowlists, roles, scopes, a
 | `oidc_identity_claims` | array[string] \| null | no | - |
 | `oidc_leeway_seconds` | number \| null | no | - |
 | `oidc_require_email_verified` | boolean \| null | no | - |
+| `oidc_tenants` | array[[`UpsertOidcTenantRequest`](#schema-upsertoidctenantrequest)] \| null | no | - |
 
 <a id="schema-updateupdatesconfigrequest"></a>
 ### `UpdateUpdatesConfigRequest`
@@ -2316,6 +2462,37 @@ Live self-update and rollback orchestration settings.
 | `keep_releases` | integer | yes | minimum=1.0; maximum=20.0 |
 | `releases_dir` | string | yes | - |
 | `service_name` | string | yes | - |
+
+<a id="schema-upsertoidctenantrequest"></a>
+### `UpsertOidcTenantRequest`
+
+Single-tenant OIDC configuration payload for full-list PATCH or surgical PUT.
+
+| Field | Type | Required | Details |
+| --- | --- | --- | --- |
+| `admin_emails` | array[string] | no | - |
+| `admin_roles` | array[string] | no | - |
+| `admin_subjects` | array[string] | no | - |
+| `algorithms` | array[string] | no | - |
+| `allow_guest_users` | boolean | no | default=`False` |
+| `allowed_client_ids` | array[string] | no | - |
+| `allowed_domains` | array[string] | no | - |
+| `allowed_emails` | array[string] | no | - |
+| `allowed_subjects` | array[string] | no | - |
+| `audiences` | array[string] | yes | minItems=1 |
+| `default_scopes` | array[[`ApiScope`](#schema-apiscope)] | no | - |
+| `enabled` | boolean | no | default=`True` |
+| `external` | boolean | no | default=`False` |
+| `identity_claims` | array[string] | no | - |
+| `issuer_url` | string | no | default=`''` |
+| `jwks_url` | string | no | default=`''` |
+| `leeway_seconds` | number | no | default=`30.0`; minimum=0.0; maximum=300.0 |
+| `mode` | [`OidcTenantMode`](#schema-oidctenantmode) | no | default=`'user'` |
+| `preset` | string \| null | no | - |
+| `quotas` | [`TenantQuotaConfig`](#schema-tenantquotaconfig) \| null | no | - |
+| `require_email_verified` | boolean | no | default=`True` |
+| `role_scopes` | object[str, array[[`ApiScope`](#schema-apiscope)]] | no | - |
+| `tenant_id` | string | yes | minLength=1; maxLength=64 |
 
 <a id="schema-validationerror"></a>
 ### `ValidationError`

@@ -14,7 +14,7 @@ from lai.cli._common import resolve_llama_executable, resolve_log_dir, resolve_s
 from lai.config.profiles import get_model_profile
 from lai.domain.errors import LaiError
 from lai.guardrails import ShieldGemmaSupervisor
-from lai.inference import LlamaCppSupervisor
+from lai.inference import LlamaCppSupervisor, validate_gpu_preflight
 
 if TYPE_CHECKING:
     from lai.config.settings import LaiSettings
@@ -22,7 +22,13 @@ if TYPE_CHECKING:
     from lai.domain.inference import ModelProfile
     from lai.ports.inference import InferenceSupervisorPort
 
-__all__ = ["build_supervisors", "create_app", "serve_async", "serve_command"]
+__all__ = [
+    "build_supervisors",
+    "create_app",
+    "serve_async",
+    "serve_command",
+    "validate_gpu_preflight",
+]
 
 
 async def _start_supervisors(
@@ -91,11 +97,12 @@ async def serve_async(
 
     try:
         if supervise:
-            llama_supervisor, guardrail_supervisor = build_supervisors(settings)
             profile = get_model_profile(
                 settings.default_model_profile,
                 settings.custom_profiles,
             )
+            validate_gpu_preflight(profile)
+            llama_supervisor, guardrail_supervisor = build_supervisors(settings)
             await _start_supervisors(
                 llama_supervisor,
                 guardrail_supervisor,
