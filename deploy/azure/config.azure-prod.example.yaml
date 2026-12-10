@@ -73,11 +73,13 @@ oidc_default_scopes:
   - "tools:safe"
 
 # Reverse proxy IP trust: trust local Nginx (and optionally Azure Application Gateway subnet CIDR)
+edge_mode: "reverse_proxy"
 trust_cloudflare_headers: false
 trusted_proxy_cidrs:
   - "127.0.0.1/32"
   - "::1/128"
   # - "10.0.1.0/24" # Uncomment if fronting with Azure Application Gateway in VNet subnet
+proxy_ip_header: "x-forwarded-for"
 
 cf_access_enabled: false
 

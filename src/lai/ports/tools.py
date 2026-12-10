@@ -55,7 +55,7 @@ class ToolExecutorPort(Protocol):
         """Atomically transition a PENDING client approval to APPROVED (with lease) or DENIED."""
         ...
 
-    async def submit_client_result(
+    async def submit_client_result(  # noqa: PLR0913
         self,
         approval_id: str,
         client_app_id: str,
@@ -63,6 +63,7 @@ class ToolExecutorPort(Protocol):
         *,
         principal_id: str,
         is_admin: bool = False,
+        tenant_id: str | None = None,
     ) -> ToolResult:
         """Validate, sanitize, guardrail-scan, and consume an approved client tool lease."""
         ...

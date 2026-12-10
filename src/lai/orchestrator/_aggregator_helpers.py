@@ -14,6 +14,7 @@ from lai.ingestion.detector import estimate_tokens
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from lai.config.settings import LaiSettings
     from lai.domain.auth import AuthPrincipal
     from lai.domain.chat import TurnInput
     from lai.domain.files import FileRecord
@@ -42,14 +43,27 @@ class ReduceParams:
     history_messages: Sequence[InferenceMessage]
 
 
-def build_map_reduce_lease(turn_input: TurnInput, principal: AuthPrincipal) -> LeaseRequest:
-    """Build a MAP_REDUCE LeaseRequest with admin quota bypass when authorized."""
+def build_map_reduce_lease(
+    turn_input: TurnInput,
+    principal: AuthPrincipal,
+    *,
+    settings: LaiSettings | None = None,
+) -> LeaseRequest:
+    """Build a MAP_REDUCE LeaseRequest with tenant quotas and admin quota bypass."""
+    quotas = settings.quotas_for_tenant(principal.tenant_id) if settings is not None else None
     return LeaseRequest(
         session_id=turn_input.session_id,
         project_id=turn_input.project_id,
         principal_id=principal.principal_id,
+        tenant_id=principal.tenant_id,
         priority=JobPriority.MAP_REDUCE,
         bypass_principal_quota=principal.has_scope(ApiScope.ADMIN),
+        max_queued_jobs_per_principal=(
+            quotas.max_queued_jobs_per_user if quotas is not None else None
+        ),
+        max_queued_jobs_per_tenant=(
+            quotas.max_queued_jobs_per_tenant if quotas is not None else None
+        ),
     )
 
 

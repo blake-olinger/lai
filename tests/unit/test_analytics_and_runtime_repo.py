@@ -85,6 +85,9 @@ async def test_sqlite_usage_analytics_rollups_tokens_and_pruning(tmp_path: Path)
         assert report.total_requests == 3
         assert report.error_count == 2
         assert report.unique_principals == 2
+        assert report.unique_tenants == 1
+        assert len(report.tenants) == 1
+        assert report.tenants[0].tenant_id == "default"
         assert report.unique_client_apps == 1
         assert report.total_prompt_tokens == 120
         assert report.total_completion_tokens == 80

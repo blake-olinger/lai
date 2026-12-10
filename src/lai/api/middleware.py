@@ -8,6 +8,7 @@ import uuid
 from typing import TYPE_CHECKING, cast
 
 from lai.api._analytics import (
+    extract_post_header_error_status,
     extract_principal_ids,
     extract_route_template,
     record_http_analytics,
@@ -150,14 +151,16 @@ class RequestContextMiddleware:
             finally:
                 duration_ms = round((time.perf_counter() - started) * _MS_PER_SECOND, 2)
                 route = extract_route_template(scope)
-                principal_id, oauth_client_id = extract_principal_ids(scope)
-                _log_rejected_cors_preflight(preflight, status_code, path)
+                effective_status = extract_post_header_error_status(scope) or status_code
+                tenant_id, principal_id, oauth_client_id = extract_principal_ids(scope)
+                _log_rejected_cors_preflight(preflight, effective_status, path)
                 await record_http_analytics(
                     scope,
                     method=method,
                     route=route,
-                    status_code=status_code,
+                    status_code=effective_status,
                     duration_ms=duration_ms,
+                    tenant_id=tenant_id,
                     principal_id=principal_id,
                     oauth_client_id=oauth_client_id,
                 )
@@ -166,8 +169,9 @@ class RequestContextMiddleware:
                     method=method,
                     path=path,
                     route=route,
-                    status_code=status_code,
+                    status_code=effective_status,
                     duration_ms=duration_ms,
+                    tenant_id=tenant_id,
                     principal_id=principal_id,
                     oauth_client_id=oauth_client_id,
                 )

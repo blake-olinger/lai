@@ -13,13 +13,13 @@ from typer.testing import CliRunner
 
 from lai.cli import models_cmd, serve_cmd
 from lai.cli.app import app as cli_app
-from lai.config.profiles import GEMMA4_26B_A4B_PROFILE
+from lai.config.profiles import GEMMA4_26B_A4B_24GB_PROFILE, GEMMA4_26B_A4B_PROFILE
 from lai.config.settings import LaiSettings
-from lai.domain.errors import InferenceBackendError
+from lai.domain.errors import InferenceBackendError, ValidationFailedError
 from lai.domain.guardrails import GuardrailConfig
 from lai.domain.inference import BackendHealth, ModelProfile
 from lai.guardrails import ShieldGemmaSupervisor
-from lai.inference import LlamaCppSupervisor, ModelDownloader
+from lai.inference import GpuPreflightInfo, LlamaCppSupervisor, ModelDownloader
 from lai.ports.inference import InferenceSupervisorPort
 
 if TYPE_CHECKING:
@@ -346,3 +346,72 @@ def test_cli_serve_startup_failure_stops_started_supervisor(
     assert res_fail.exit_code == 1
     assert "Server startup failed" in res_fail.output
     assert events == ["start:llama", "stop:llama"]
+
+
+def test_cli_serve_gpu_preflight_runs_before_supervisors_and_skips_no_supervise(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `lai serve` invokes validate_gpu_preflight before spawning supervisors."""
+    cfg_path = _write_cli_config(tmp_path)
+    preflight_profiles: list[ModelProfile] = []
+    build_called = False
+
+    def _failing_preflight(profile: ModelProfile) -> GpuPreflightInfo:
+        preflight_profiles.append(profile)
+        msg = (
+            f"Model profile '{profile.name}' requires at least {profile.min_vram_mb} MiB VRAM, "
+            "but detected GPU 'NVIDIA A10-8Q' reports only 8192 MiB."
+        )
+        raise ValidationFailedError(msg, code="gpu_preflight_failed")
+
+    def _forbidden_build(
+        _settings: LaiSettings,
+    ) -> tuple[InferenceSupervisorPort, ShieldGemmaSupervisor | None]:
+        nonlocal build_called
+        build_called = True
+        msg = "build_supervisors must not run when GPU preflight fails"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(serve_cmd, "validate_gpu_preflight", _failing_preflight)
+    monkeypatch.setattr(serve_cmd, "build_supervisors", _forbidden_build)
+
+    res_fail = CliRunner().invoke(
+        cli_app,
+        ["serve", "--config", str(cfg_path), "--profile", GEMMA4_26B_A4B_24GB_PROFILE.name],
+    )
+    assert res_fail.exit_code == 1
+    assert "gpu_preflight_failed" in res_fail.output
+    assert "20480 MiB" in res_fail.output
+    assert preflight_profiles == [GEMMA4_26B_A4B_24GB_PROFILE]
+    assert build_called is False
+
+    # --no-supervise skips validate_gpu_preflight and runs Uvicorn directly
+    class _NoopServer:
+        def __init__(self, _config: uvicorn.Config) -> None:
+            pass
+
+        async def serve(self) -> None:
+            return None
+
+    def _noop_create_app(_settings: LaiSettings, *, config_path: Path | None = None) -> FastAPI:
+        del config_path
+        return FastAPI()
+
+    monkeypatch.setattr(serve_cmd, "create_app", _noop_create_app)
+    monkeypatch.setattr(uvicorn, "Server", _NoopServer)
+    preflight_profiles.clear()
+
+    res_no_sup = CliRunner().invoke(
+        cli_app,
+        [
+            "serve",
+            "--config",
+            str(cfg_path),
+            "--profile",
+            GEMMA4_26B_A4B_24GB_PROFILE.name,
+            "--no-supervise",
+        ],
+    )
+    assert res_no_sup.exit_code == 0, res_no_sup.output
+    assert preflight_profiles == []

@@ -51,6 +51,7 @@ class ModelProfile(StrictModel):
     parallel_slots: int = Field(default=1, ge=1)
     n_gpu_layers: int = Field(default=999, ge=0)
     cpu_moe_layers: int = Field(default=3, ge=0)
+    min_vram_mb: int = Field(default=0, ge=0)
     batch_size: int = Field(default=2048, ge=1)
     ubatch_size: int = Field(default=512, ge=1)
     jinja: bool = True

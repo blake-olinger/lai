@@ -13,6 +13,8 @@ from lai import domain as dom
 from lai.config.logging import bind_request_id, configure_logging, get_logger, get_request_id
 from lai.config.profiles import (
     DEFAULT_MODEL_PROFILE_NAME,
+    GEMMA4_26B_A4B_24GB_PROFILE,
+    GEMMA4_26B_A4B_24GB_PROFILE_NAME,
     GEMMA4_26B_A4B_PROFILE,
     get_model_profile,
 )
@@ -20,11 +22,20 @@ from lai.config.settings import LaiSettings, load_settings
 from lai.domain import ApiScope, AuthMethod, AuthPrincipal, ClientAppRecord, RequestCredentials
 from lai.domain import errors as derr
 from lai.domain import ids as did
+from lai.domain.analytics import (
+    AnalyticsReport,
+    PrincipalUsageSummary,
+    TenantUsageSummary,
+    TokenUsageRecord,
+    UsageEvent,
+)
 from lai.domain.base import MutableStateModel, StrictModel, utc_now
+from lai.domain.guardrails import GuardrailConfig, GuardrailVerdict, PromptAuditEntry
 from lai.domain.inference import ModelProfile
 from lai.domain.projects import CreateProjectInput, Project
 from lai.domain.scheduler import JobPriority, LeaseRequest, SpoolerSnapshot
 from lai.domain.tools import PermissionTier, ToolExecutionContext
+from lai.scheduler.spooler import InferenceSpooler
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -59,10 +70,16 @@ EXPECTED_SETTINGS_DEFAULTS: dict[str, object] = {
     "max_projects_per_principal": 10,
     "max_storage_bytes_per_principal": 1_073_741_824,
     "max_queued_jobs_per_principal": 4,
+    "max_projects_per_tenant": 200,
+    "max_storage_bytes_per_tenant": 10_737_418_240,
+    "max_queued_jobs_per_tenant": 32,
     "keepalive_interval_seconds": 10.0,
     "json_keepalive_threshold_seconds": 20.0,
     "rate_limit_rpm": 120,
+    "tenant_rate_limit_rpm": 1200,
+    "edge_mode": None,
     "cf_access_enabled": False,
+    "cf_access_exempt_loopback": True,
     "trust_cloudflare_headers": False,
     "cors_allowed_origins": (),
     "cors_extra_allow_headers": (),
@@ -181,6 +198,7 @@ def test_gemma4_profile_defaults_and_resolution() -> None:
     """Default Gemma 4 26B A4B profile matches hardware-tuned llama.cpp flags."""
     profile = get_model_profile(DEFAULT_MODEL_PROFILE_NAME)
     assert profile == GEMMA4_26B_A4B_PROFILE
+    assert get_model_profile(GEMMA4_26B_A4B_24GB_PROFILE_NAME) == GEMMA4_26B_A4B_24GB_PROFILE
     dumped = profile.model_dump()
     for key, expected_value in EXPECTED_GEMMA4_FIELDS.items():
         assert dumped[key] == expected_value
@@ -347,3 +365,75 @@ def test_pluggable_auth_scopes_credentials_and_context_fields() -> None:
     assert lease_bp.bypass_principal_quota is True
     snap = SpoolerSnapshot()
     assert (snap.total_evicted, snap.avg_wait_ms) == (0, 0.0)
+
+
+async def test_profile_guardrails_analytics_and_spooler_v03_extensions() -> None:
+    """Verify 24 GB model profile, guardrail config/audit fields, analytics models, and spooler."""
+    prof24 = get_model_profile(GEMMA4_26B_A4B_24GB_PROFILE_NAME)
+    assert prof24 == GEMMA4_26B_A4B_24GB_PROFILE
+    assert (prof24.name, prof24.cpu_moe_layers, prof24.min_vram_mb) == (
+        "gemma4-26b-a4b-24gb",
+        0,
+        20480,
+    )
+    assert (GEMMA4_26B_A4B_PROFILE.cpu_moe_layers, GEMMA4_26B_A4B_PROFILE.min_vram_mb) == (8, 0)
+    assert (prof24.hf_repo, prof24.hf_revision, prof24.sha256) == (
+        GEMMA4_26B_A4B_PROFILE.hf_repo,
+        GEMMA4_26B_A4B_PROFILE.hf_revision,
+        GEMMA4_26B_A4B_PROFILE.sha256,
+    )
+    with pytest.raises(ValidationError):
+        ModelProfile(name="bad", hf_repo="r", hf_filename="f", min_vram_mb=-1)
+
+    gcfg = GuardrailConfig()
+    assert (gcfg.allow_cache_max_entries, gcfg.max_queued_evaluations) == (2048, 64)
+    zero_cache = GuardrailConfig(allow_cache_max_entries=0, max_queued_evaluations=1)
+    assert (zero_cache.allow_cache_max_entries, zero_cache.max_queued_evaluations) == (0, 1)
+    with pytest.raises(ValidationError):
+        GuardrailConfig(allow_cache_max_entries=-1)
+    with pytest.raises(ValidationError):
+        GuardrailConfig(max_queued_evaluations=0)
+    audit = PromptAuditEntry(
+        verdict=GuardrailVerdict.ALLOW,
+        provider="p",
+        prompt_sha256="0" * 64,
+        prompt_chars=1,
+        scrubbed_prompt="x",
+    )
+    assert (audit.tenant_id, audit.model_copy(update={"tenant_id": "t1"}).tenant_id) == (None, "t1")
+
+    ev = UsageEvent(method="GET", route="/x", status_code=200, duration_ms=1.0)
+    tok = TokenUsageRecord(principal_id="u1")
+    ps = PrincipalUsageSummary(
+        principal_id="u1",
+        request_count=1,
+        error_count=0,
+        prompt_tokens=0,
+        completion_tokens=0,
+        total_tokens=0,
+    )
+    ts = TenantUsageSummary(
+        tenant_id="t1",
+        request_count=2,
+        error_count=1,
+        unique_principals=1,
+        prompt_tokens=10,
+        completion_tokens=5,
+        total_tokens=15,
+    )
+    rep = AnalyticsReport(
+        window_hours=24,
+        total_requests=0,
+        error_count=0,
+        error_rate=0.0,
+        unique_principals=0,
+        unique_client_apps=0,
+        total_prompt_tokens=0,
+        total_completion_tokens=0,
+        total_tokens=0,
+    )
+    assert (ev.tenant_id, tok.tenant_id, ps.tenant_id) == (None, None, None)
+    assert (rep.unique_tenants, rep.tenants, ts.tenant_id) == (0, [], "t1")
+    await InferenceSpooler().check_capacity(
+        LeaseRequest(session_id="s1", project_id="p1", tenant_id="acme")
+    )

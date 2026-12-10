@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import secrets
 from contextlib import asynccontextmanager
@@ -17,19 +19,40 @@ from lai.api.app import create_app
 from lai.api.runtime import build_app_services, close_app_services
 from lai.config.settings import LaiSettings
 from lai.domain.auth import ApiScope, AuthMethod, AuthPrincipal
-from lai.domain.chat import Message, Session, TokenUsage, TurnInput
-from lai.domain.errors import AuthorizationError
-from lai.domain.guardrails import GuardrailBlockMode, GuardrailConfig
-from lai.domain.inference import BackendHealth, InferenceChunk, InferenceRequest, InferenceResponse
+from lai.domain.chat import (
+    ContentDeltaEvent,
+    Message,
+    Session,
+    TokenUsage,
+    TurnCompletedEvent,
+    TurnInput,
+)
+from lai.domain.errors import AuthorizationError, InferenceBackendError
+from lai.domain.guardrails import (
+    GuardrailBlockMode,
+    GuardrailConfig,
+    GuardrailDecision,
+    GuardrailVerdict,
+)
+from lai.domain.inference import (
+    BackendHealth,
+    InferenceChunk,
+    InferenceRequest,
+    InferenceResponse,
+    InferenceToolCall,
+)
 from lai.domain.observability import LoggingConfig
 from lai.domain.projects import Project
+from lai.domain.tools import ApprovalStatus, PermissionTier, ToolSpec
 from lai.guardrails import CompositeGuardrailPipeline, RegexPolicyGuardrailProvider
 from lai.orchestrator import TurnOrchestrator
+from lai.ports.guardrails import GuardrailProviderPort
 from lai.ports.inference import InferenceProviderPort
 from lai.ports.repositories import SessionRepositoryPort
 from lai.ports.scheduler import SessionGatePort
 from lai.scheduler import SessionGate
 from lai.security import generate_api_key
+from lai.tools import GuardedToolExecutor
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator
@@ -287,7 +310,10 @@ async def test_http_error_block_mode_across_sessions_and_openai_routes(tmp_path:
             )
             for resp in (r_ses, r_oai):
                 _assert_blocked_headers(resp, HTTPStatus.UNPROCESSABLE_CONTENT)
-                assert resp.json()["error"]["code"] == "prompt_blocked_by_guardrail"
+                assert resp.headers["X-LAI-Guardrail-Direction"] == "ingress"
+                payload = resp.json()["error"]
+                assert payload["code"] == "prompt_blocked_by_guardrail"
+                assert payload["details"]["direction"] == "ingress"
         assert env.inf.requests == []
         assert await env.svc.session_repo.list_messages("ses_1") == []
 
@@ -347,3 +373,153 @@ async def test_concurrent_blocked_then_allowed_serializes_on_session(tmp_path: P
         msgs = await env.svc.session_repo.list_messages("ses_1")
         assert [m.content for m in msgs] == ["Follow-up", "gemma4 safe reply"]
         assert all(_UNSAFE not in m.content for m in env.inf.requests[0].messages)
+
+
+class _EgressTimeoutProvider(GuardrailProviderPort):
+    """Allows ingress prompts and raises InferenceBackendError on egress evaluation."""
+
+    @property
+    def name(self) -> str:
+        return "timeout-on-egress"
+
+    async def evaluate(self, prompt: str) -> GuardrailDecision:
+        sha = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        return GuardrailDecision(
+            verdict=GuardrailVerdict.ALLOW,
+            provider=self.name,
+            prompt_sha256=sha,
+            prompt_chars=len(prompt),
+            scrubbed_prompt=prompt,
+        )
+
+    async def evaluate_response(self, prompt: str, response: str) -> GuardrailDecision:
+        del prompt, response
+        msg = "shieldgemma egress backend timed out"
+        raise InferenceBackendError(msg)
+
+
+class _ToolCallInference(InferenceProviderPort):
+    async def chat_complete(self, request: InferenceRequest) -> InferenceResponse:
+        del request
+        return InferenceResponse(content="unused")
+
+    async def chat_stream(self, request: InferenceRequest) -> AsyncGenerator[InferenceChunk]:
+        del request
+        tc = InferenceToolCall(id="tc_eg_1", name="deploy_tool", arguments_json='{"env":"prod"}')
+        yield InferenceChunk(
+            tool_calls=(tc,),
+            finish_reason="tool_calls",
+            usage=TokenUsage(prompt_tokens=8, completion_tokens=4, total_tokens=12),
+        )
+
+    async def health(self) -> BackendHealth:
+        return BackendHealth(healthy=True, status="ok")
+
+
+async def test_egress_backend_unavailable_revokes_approval_and_skips_persistence(
+    tmp_path: Path,
+) -> None:
+    """Egress timeout revokes pending approvals, skips persist_assistant, and audits tenant_id."""
+    data_dir = tmp_path / "data"
+    settings = LaiSettings(
+        data_dir=data_dir,
+        models_dir=tmp_path / "models",
+        bin_dir=tmp_path / "bin",
+        logging=LoggingConfig(log_dir=data_dir / "logs", enable_file_logs=False),
+        guardrails=GuardrailConfig(
+            enabled=True,
+            block_mode=GuardrailBlockMode.REFUSAL_MESSAGE,
+            fail_open=False,
+            refusal_text=_REFUSAL,
+        ),
+    )
+    svc = await build_app_services(settings)
+    try:
+        await svc.project_repo.create(Project(id="prj_eg", name="Egress", tenant_id="tenant-eg"))
+        await svc.session_repo.create_session(Session(id="ses_eg", project_id="prj_eg", title="S"))
+        executor = GuardedToolExecutor(svc.tool_audit_repo)
+        glogs = data_dir / "glogs"
+        with CompositeGuardrailPipeline(
+            settings.guardrails,
+            providers=[_EgressTimeoutProvider()],
+            log_dir=glogs,
+        ) as pipeline:
+            orch = TurnOrchestrator(
+                settings,
+                svc.session_repo,
+                svc.file_repo,
+                svc.blob_store,
+                _ToolCallInference(),
+                svc.spooler,
+                SessionGate(),
+                pipeline,
+                tool_executor=executor,
+            )
+            deploy_spec = ToolSpec(
+                name="deploy_tool",
+                description="Deploy service",
+                permission_tier=PermissionTier.READ,
+                requires_approval_by_default=True,
+            )
+            principal = AuthPrincipal(
+                principal_id="oidc:tenant-eg:u1",
+                tenant_id="tenant-eg",
+                auth_method=AuthMethod.OIDC,
+                scopes=(ApiScope.CHAT_WRITE, ApiScope.TOOLS_SAFE),
+            )
+            events = [
+                ev
+                async for ev in orch.run_turn_stream(
+                    TurnInput(
+                        session_id="ses_eg",
+                        project_id="prj_eg",
+                        user_message="Deploy prod",
+                        client_tools=(deploy_spec,),
+                        client_app_id="app_eg",
+                        client_allowed_tiers=(PermissionTier.READ,),
+                    ),
+                    principal,
+                )
+            ]
+
+        deltas = [ev.delta for ev in events if isinstance(ev, ContentDeltaEvent)]
+        assert deltas == [_REFUSAL]
+        done = next(ev.output for ev in events if isinstance(ev, TurnCompletedEvent))
+        assert (
+            done.guardrail_blocked,
+            done.guardrail_policy,
+            done.guardrail_direction,
+        ) == (True, "guardrail_backend_unavailable", "egress")
+
+        # Pending approval created before egress scan must be revoked.
+        assert await svc.tool_audit_repo.list_pending_approvals("prj_eg", "ses_eg") == []
+        audits = await svc.tool_audit_repo.list_audits("prj_eg", "ses_eg")
+        assert audits
+        approval_id = audits[0].approval_id
+        assert approval_id is not None
+        revoked = await svc.tool_audit_repo.get_approval(approval_id)
+        assert revoked is not None
+        assert (revoked.status, revoked.decision_note) == (
+            ApprovalStatus.DENIED,
+            "blocked_by_egress_guardrail",
+        )
+
+        # Transient guardrail backend outage must NOT persist refusal into session history.
+        assert await svc.session_repo.list_messages("ses_eg") == []
+
+        audit_entries = [
+            json.loads(line)
+            for line in (glogs / "prompts_audit.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert any(
+            e["direction"] == "ingress" and e["tenant_id"] == "tenant-eg" for e in audit_entries
+        )
+        assert any(
+            e["direction"] == "egress"
+            and e["violated_policy"] == "guardrail_backend_unavailable"
+            and e["tenant_id"] == "tenant-eg"
+            for e in audit_entries
+        )
+    finally:
+        await close_app_services(svc)

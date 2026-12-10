@@ -20,6 +20,7 @@ DEFAULT_CORS_ALLOW_HEADERS: tuple[str, ...] = (
     "X-LAI-File-Ids",
     "X-LAI-Filename",
     "X-LAI-Context-Mode",
+    "X-LAI-End-User-Id",
     # Official OpenAI JS/TS SDK (Stainless) browser headers
     "X-Stainless-Arch",
     "X-Stainless-Helper-Method",
@@ -39,6 +40,7 @@ CORS_EXPOSE_HEADERS: tuple[str, ...] = (
     "Retry-After",
     "X-LAI-Guardrail-Blocked",
     "X-LAI-Guardrail-Policy",
+    "X-LAI-Guardrail-Direction",
 )
 
 

@@ -12,6 +12,7 @@ from lai.domain.analytics import (
     GuardrailPolicyCount,
     HourlyUsageBucket,
     PrincipalUsageSummary,
+    TenantUsageSummary,
 )
 from lai.domain.guardrails import GuardrailDirection
 
@@ -77,11 +78,14 @@ async def query_endpoints(
 async def query_principals(
     db: SqliteDatabase,
     start_bucket: str,
+    *,
+    tenant_id: str | None = None,
 ) -> list[PrincipalUsageSummary]:
-    """Return aggregated requests, errors, and tokens per opaque principal and client app."""
+    """Return aggregated requests, errors, and tokens per tenant, opaque principal, and app."""
     rows = await db.fetch_all(
         """
         SELECT
+            tenant_id,
             principal_id,
             oauth_client_id,
             SUM(request_count) AS request_count,
@@ -91,14 +95,16 @@ async def query_principals(
             SUM(total_tokens) AS total_tokens
         FROM usage_principal_hourly
         WHERE bucket_hour >= ?
-        GROUP BY principal_id, oauth_client_id
-        ORDER BY request_count DESC, total_tokens DESC, principal_id ASC;
+          AND (? IS NULL OR tenant_id = ?)
+        GROUP BY tenant_id, principal_id, oauth_client_id
+        ORDER BY request_count DESC, total_tokens DESC, tenant_id ASC, principal_id ASC;
         """,
-        (start_bucket,),
+        (start_bucket, tenant_id, tenant_id),
     )
     return [
         PrincipalUsageSummary(
             principal_id=str(row["principal_id"]),
+            tenant_id=str(row["tenant_id"]),
             oauth_client_id=str(row["oauth_client_id"]) or None,
             request_count=int(row["request_count"]),
             error_count=int(row["error_count"]),
@@ -110,9 +116,50 @@ async def query_principals(
     ]
 
 
+async def query_tenants(
+    db: SqliteDatabase,
+    start_bucket: str,
+    *,
+    tenant_id: str | None = None,
+) -> list[TenantUsageSummary]:
+    """Return aggregated requests, errors, distinct principals, and tokens per tenant."""
+    rows = await db.fetch_all(
+        """
+        SELECT
+            tenant_id,
+            SUM(request_count) AS request_count,
+            SUM(error_count) AS error_count,
+            COUNT(DISTINCT principal_id) AS unique_principals,
+            SUM(prompt_tokens) AS prompt_tokens,
+            SUM(completion_tokens) AS completion_tokens,
+            SUM(total_tokens) AS total_tokens
+        FROM usage_principal_hourly
+        WHERE bucket_hour >= ?
+          AND (? IS NULL OR tenant_id = ?)
+        GROUP BY tenant_id
+        ORDER BY request_count DESC, total_tokens DESC, tenant_id ASC;
+        """,
+        (start_bucket, tenant_id, tenant_id),
+    )
+    return [
+        TenantUsageSummary(
+            tenant_id=str(row["tenant_id"]),
+            request_count=int(row["request_count"]),
+            error_count=int(row["error_count"]),
+            unique_principals=int(row["unique_principals"]),
+            prompt_tokens=int(row["prompt_tokens"]),
+            completion_tokens=int(row["completion_tokens"]),
+            total_tokens=int(row["total_tokens"]),
+        )
+        for row in rows
+    ]
+
+
 async def query_hourly(
     db: SqliteDatabase,
     start_bucket: str,
+    *,
+    tenant_id: str | None = None,
 ) -> list[HourlyUsageBucket]:
     """Return merged hourly request, error, and token trend points."""
     ep_rows = await db.fetch_all(
@@ -135,10 +182,11 @@ async def query_hourly(
             SUM(total_tokens) AS total_tokens
         FROM usage_principal_hourly
         WHERE bucket_hour >= ?
+          AND (? IS NULL OR tenant_id = ?)
         GROUP BY bucket_hour
         ORDER BY bucket_hour ASC;
         """,
-        (start_bucket,),
+        (start_bucket, tenant_id, tenant_id),
     )
     merged: dict[str, tuple[int, int, int]] = {}
     for row in ep_rows:

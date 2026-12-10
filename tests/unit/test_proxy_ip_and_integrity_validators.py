@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
 import pytest
+import respx
+from scripts._e2e_fixtures import SpnSmokeOptions, run_optional_multitenant_spn_checks
 from typer.testing import CliRunner
 
 from lai.api.deps import resolve_client_ip
@@ -15,7 +19,9 @@ from lai.cli.app import app as cli_app
 from lai.config.settings import LaiSettings, load_settings
 from lai.domain.auth import RequestCredentials
 from lai.domain.errors import ValidationFailedError
+from lai.domain.guardrails import GuardrailOutputMode
 from lai.domain.inference import ModelIntegrityConfig, ModelProfile
+from lai.domain.tenancy import EdgeMode, OidcTenantMode
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _GOOD_SHA = "a" * 64
@@ -141,6 +147,38 @@ def test_resolve_client_ip_proxy_headers_and_spoofing_resistance(case: _ProxyCas
     assert actual == case.expected
 
 
+def _assert_24gb_cloud_overlay(cloud_cfg: LaiSettings) -> None:
+    """Assert shared v0.3.0 invariants across GCP L4 and Azure A10 24 GB overlays."""
+    assert cloud_cfg.default_model_profile == "gemma4-26b-a4b-24gb"
+    assert cloud_cfg.edge_mode is EdgeMode.CLOUDFLARE_TUNNEL
+    assert cloud_cfg.trust_cloudflare_headers is True
+    assert cloud_cfg.trusted_proxy_cidrs == ()
+    assert cloud_cfg.proxy_ip_header == "cf-connecting-ip"
+    assert cloud_cfg.ip_rate_limit_rpm == 2400
+    assert cloud_cfg.max_projects_per_principal == 10
+    assert cloud_cfg.max_storage_bytes_per_principal == 1_073_741_824
+    assert cloud_cfg.max_queued_jobs_per_principal == 4
+    assert cloud_cfg.rate_limit_rpm == 120
+    assert cloud_cfg.max_projects_per_tenant == 200
+    assert cloud_cfg.max_storage_bytes_per_tenant == 10_737_418_240
+    assert cloud_cfg.max_queued_jobs_per_tenant == 32
+    assert cloud_cfg.tenant_rate_limit_rpm == 1200
+    assert cloud_cfg.guardrails.output_mode is GuardrailOutputMode.BUFFERED
+    assert cloud_cfg.guardrails.allow_runtime_disable is False
+    assert len(cloud_cfg.oidc_tenants) == 3
+    op, test_spn, prod_spn = cloud_cfg.oidc_tenants
+    assert (op.tenant_id, op.preset, op.mode, op.external) == (
+        "operator-google",
+        "google",
+        OidcTenantMode.USER,
+        False,
+    )
+    assert op.issuer_url == "https://accounts.google.com"
+    assert op.jwks_url == "https://www.googleapis.com/oauth2/v3/certs"
+    assert (test_spn.mode, test_spn.external) == (OidcTenantMode.SPN, True)
+    assert (prod_spn.mode, prod_spn.external) == (OidcTenantMode.SPN, True)
+
+
 def test_model_integrity_strict_allowlist_proxy_cidrs_and_deploy_overlays(tmp_path: Path) -> None:
     """Verify strict_allowlist, trusted_proxy_cidrs, oidc_identity_claims, and deploy YAMLs."""
     defaults = LaiSettings()
@@ -192,10 +230,22 @@ def test_model_integrity_strict_allowlist_proxy_cidrs_and_deploy_overlays(tmp_pa
             oidc_identity_claims=(),
         )
 
+    example = load_settings(REPO_ROOT / "config" / "config.example.yaml")
     azure = load_settings(REPO_ROOT / "deploy" / "azure" / "config.azure-prod.example.yaml")
     cf = load_settings(REPO_ROOT / "deploy" / "cloudflare" / "config.test.example.yaml")
+    gcp_24gb = load_settings(REPO_ROOT / "deploy" / "gcp" / "config.gcp-24gb.example.yaml")
+    azure_24gb = load_settings(REPO_ROOT / "deploy" / "azure" / "config.azure-24gb.example.yaml")
+
+    assert example.edge_mode is EdgeMode.LOOPBACK_ONLY
     assert azure.oidc_require_email_verified is False
+    assert azure.edge_mode is EdgeMode.REVERSE_PROXY
     assert cf.trust_cloudflare_headers is True
+    assert cf.edge_mode is EdgeMode.CLOUDFLARE_TUNNEL
+    assert cf.trusted_proxy_cidrs == ()
+    assert cf.proxy_ip_header == "cf-connecting-ip"
+
+    _assert_24gb_cloud_overlay(gcp_24gb)
+    _assert_24gb_cloud_overlay(azure_24gb)
 
     bad_yaml = tmp_path / "bad.yaml"
     bad_yaml.write_text("trusted_proxy_cidrs:\n  - invalid\n", encoding="utf-8")
@@ -224,3 +274,66 @@ def test_model_integrity_strict_allowlist_proxy_cidrs_and_deploy_overlays(tmp_pa
         assert stat.S_IMODE((data_out / "backups").stat().st_mode) == 0o700
         assert stat.S_IMODE((data_out / "lai.db").stat().st_mode) == 0o600
         assert stat.S_IMODE(cfg_out.stat().st_mode) == 0o600
+
+
+def _mock_spn_projects_handler(request: httpx.Request) -> httpx.Response:
+    end_user = request.headers.get("X-LAI-End-User-Id")
+    if request.method == "GET" and end_user is None:
+        return httpx.Response(422, json={"error": {"code": "missing_end_user_id"}})
+    if request.method == "POST" and end_user == "user_a":
+        return httpx.Response(201, json={"id": "prj_spn_a"})
+    return httpx.Response(200, json={"items": []})
+
+
+def _mock_spn_project_item_handler(request: httpx.Request) -> httpx.Response:
+    auth = request.headers.get("Authorization")
+    end_user = request.headers.get("X-LAI-End-User-Id")
+    if request.method == "DELETE" and auth == "Bearer tok-spn" and end_user == "user_a":
+        return httpx.Response(200, json={"deleted": True})
+    if auth == "Bearer tok-spn" and end_user == "user_a":
+        return httpx.Response(200, json={"id": "prj_spn_a"})
+    return httpx.Response(404, json={"error": {"code": "not_found"}})
+
+
+def _mock_spn_oai_handler(request: httpx.Request) -> httpx.Response:
+    hdr_user = request.headers.get("X-LAI-End-User-Id")
+    body_user = json.loads(request.content).get("user")
+    if hdr_user is None and body_user is None:
+        return httpx.Response(422, json={"error": {"code": "missing_end_user_id"}})
+    if hdr_user == "user_a" and body_user == "user_b":
+        return httpx.Response(422, json={"error": {"code": "end_user_id_mismatch"}})
+    if body_user == "user_b":
+        return httpx.Response(404, json={"error": {"code": "not_found"}})
+    return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+
+@respx.mock
+async def test_e2e_smoke_optional_multitenant_spn_helper() -> None:
+    """Optional SPN smoke helper skips when unset and verifies 422/404/models when enabled."""
+    base = "http://lai.test"
+    async with httpx.AsyncClient() as client:
+        skipped = await run_optional_multitenant_spn_checks(client, SpnSmokeOptions(base_url=base))
+        assert skipped.startswith("skipped")
+
+        respx.get(f"{base}/v1/models").mock(
+            return_value=httpx.Response(200, json={"data": [{"id": "gemma4-26b-a4b-24gb"}]})
+        )
+        respx.route(url=f"{base}/v1/projects").mock(side_effect=_mock_spn_projects_handler)
+        respx.route(url=f"{base}/v1/projects/prj_spn_a").mock(
+            side_effect=_mock_spn_project_item_handler
+        )
+        respx.post(f"{base}/v1/chat/completions").mock(side_effect=_mock_spn_oai_handler)
+
+        summary = await run_optional_multitenant_spn_checks(
+            client,
+            SpnSmokeOptions(
+                base_url=base,
+                model_name="gemma4-26b-a4b-24gb",
+                spn_token="tok-spn",  # noqa: S106
+                user_a="user_a",
+                user_b="user_b",
+                second_tenant_token="tok-other",  # noqa: S106
+            ),
+        )
+        assert "spn-guards+coworker-404+models-exempt" in summary
+        assert "cross-tenant-404" in summary

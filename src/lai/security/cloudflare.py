@@ -25,13 +25,16 @@ if TYPE_CHECKING:
 _HEADER_CLIENT_ID = "cf-access-client-id"
 _HEADER_CLIENT_SECRET_HDR = "cf-access-client-secret"  # noqa: S105
 _HEADER_JWT_ASSERTION = "cf-access-jwt-assertion"
+_HEADER_CDN_LOOP = "cdn-loop"
 _ALLOWED_EDGE_ALGORITHMS = frozenset({"RS256", "ES256"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 
 
 class CloudflareEdgeConfig(StrictModel):
     """Configuration for Cloudflare Access edge validation."""
 
     enabled: bool = False
+    exempt_loopback: bool = True
     client_id: str | None = None
     client_secret: str | None = None
     team_domain: str | None = None
@@ -44,6 +47,11 @@ class CloudflareEdgeConfig(StrictModel):
 def _normalize_headers(headers: Mapping[str, str]) -> dict[str, str]:
     """Lowercase all header names for case-insensitive lookup."""
     return {key.lower(): value for key, value in headers.items()}
+
+
+def _has_cloudflare_headers(headers: Mapping[str, str]) -> bool:
+    """Return True when any Cloudflare proxy header (`cf-*` or `cdn-loop`) is present."""
+    return any(name.startswith("cf-") or name == _HEADER_CDN_LOOP for name in headers)
 
 
 def _normalize_issuer(team_domain: str | None) -> str | None:
@@ -106,21 +114,45 @@ class CloudflareEdgeVerifier(EdgeVerifierPort):
         """Fetch Cloudflare Access certs from `team_domain/cdn-cgi/access/certs`."""
         await self._jwks_cache.refresh()
 
+    def _jwt_mode_configured(self) -> bool:
+        """Return True when JWT edge verification is configured (team_domain, jwks, or callback)."""
+        return (
+            self._jwt_verifier is not None
+            or self._jwks_cache.jwks is not None
+            or _normalize_issuer(self._config.team_domain) is not None
+        )
+
+    def _is_exempt_loopback(
+        self,
+        credentials: RequestCredentials,
+        headers: Mapping[str, str],
+    ) -> bool:
+        """Return True for direct loopback calls with exempt_loopback=True and no CF headers."""
+        return (
+            self._config.exempt_loopback
+            and credentials.client_host in _LOOPBACK_HOSTS
+            and not _has_cloudflare_headers(headers)
+        )
+
     async def verify_edge(self, credentials: RequestCredentials) -> None:
-        """Verify Cloudflare Access service token or edge JWT when enabled."""
+        """Verify Cloudflare Access edge JWT or service token when enabled."""
         if not self._config.enabled:
             return
 
         headers = _normalize_headers(credentials.headers)
-        provided_id = headers.get(_HEADER_CLIENT_ID)
-        provided_secret = headers.get(_HEADER_CLIENT_SECRET_HDR)
-        if provided_id is not None or provided_secret is not None:
-            self._verify_service_token(provided_id, provided_secret)
+        if self._is_exempt_loopback(credentials, headers):
             return
 
         assertion = headers.get(_HEADER_JWT_ASSERTION)
-        if assertion:
+        provided_id = headers.get(_HEADER_CLIENT_ID)
+        provided_secret = headers.get(_HEADER_CLIENT_SECRET_HDR)
+
+        if assertion and (self._jwt_mode_configured() or not provided_secret):
             await self._verify_jwt_assertion(assertion)
+            return
+
+        if provided_id is not None or provided_secret is not None:
+            self._verify_service_token(provided_id, provided_secret)
             return
 
         get_component_logger("security").warning(

@@ -20,8 +20,11 @@ from lai.scheduler import stream_with_sse_keepalive
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
+    from fastapi import Request
+
 _DEFAULT_PEEK_BUDGET_SECONDS = 0.25
 _INTERNAL_ERROR_CODE = "internal_error"
+_INTERNAL_ERROR_STATUS = 500
 _INTERNAL_ERROR_MESSAGE = "An unexpected internal server error occurred."
 _fatal_logger = logging.getLogger("lai.api")
 
@@ -204,17 +207,32 @@ def _log_unhandled_sse_exception(exc: Exception) -> None:
         _fatal_logger.critical(alert_payload, exc_info=exc)
 
 
+def record_post_header_error_status(request: Request) -> Callable[[int], None]:
+    """Return a callback storing a post-header streaming error HTTP status on request.state."""
+
+    def _record(status_code: int) -> None:
+        request.state.post_header_error_status = status_code
+
+    return _record
+
+
 async def _guard_sse_frames(
     frames: AsyncIterator[str],
     on_error: Callable[[LaiError], str],
+    *,
+    on_error_status: Callable[[int], None] | None = None,
 ) -> AsyncIterator[str]:
     """Stream SSE frames and emit a formatted terminal frame if an error occurs mid-stream."""
     try:
         async for frame in frames:
             yield frame
     except LaiError as exc:
+        if on_error_status is not None:
+            on_error_status(exc.status_code)
         yield on_error(exc)
     except Exception as exc:  # noqa: BLE001
+        if on_error_status is not None:
+            on_error_status(_INTERNAL_ERROR_STATUS)
         _log_unhandled_sse_exception(exc)
         yield on_error(LaiError(_INTERNAL_ERROR_MESSAGE, code=_INTERNAL_ERROR_CODE))
 
@@ -244,13 +262,29 @@ async def format_orchestrator_sse(
         yield f"event: {event.event_type}\ndata: {event.model_dump_json()}\n\n"
 
 
-async def guard_orchestrator_sse_frames(frames: AsyncIterator[str]) -> AsyncIterator[str]:
+async def guard_orchestrator_sse_frames(
+    frames: AsyncIterator[str],
+    *,
+    on_error_status: Callable[[int], None] | None = None,
+) -> AsyncIterator[str]:
     """Convert mid-stream LaiErrors and unhandled exceptions on orchestrator SSE streams."""
-    async for frame in _guard_sse_frames(frames, _format_orchestrator_error_frame):
+    async for frame in _guard_sse_frames(
+        frames,
+        _format_orchestrator_error_frame,
+        on_error_status=on_error_status,
+    ):
         yield frame
 
 
-async def guard_openai_sse_frames(frames: AsyncIterator[str]) -> AsyncIterator[str]:
+async def guard_openai_sse_frames(
+    frames: AsyncIterator[str],
+    *,
+    on_error_status: Callable[[int], None] | None = None,
+) -> AsyncIterator[str]:
     """Convert mid-stream LaiErrors and unhandled exceptions on OpenAI SSE streams plus [DONE]."""
-    async for frame in _guard_sse_frames(frames, _format_openai_error_frame):
+    async for frame in _guard_sse_frames(
+        frames,
+        _format_openai_error_frame,
+        on_error_status=on_error_status,
+    ):
         yield frame

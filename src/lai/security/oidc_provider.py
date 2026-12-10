@@ -1,38 +1,38 @@
-"""OIDC JWT authentication provider with JWKS TTL caching and claim enforcement."""
+"""OIDC JWT authentication provider with shared JWKS caches and multi-tenant matching."""
 
 from __future__ import annotations
 
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
-import jwt
 from pydantic import Field
 
-from lai.domain.auth import ApiScope, AuthMethod, AuthPrincipal, RequestCredentials
+from lai.domain.auth import ApiScope, AuthPrincipal, RequestCredentials
 from lai.domain.base import StrictModel
 from lai.domain.errors import AuthenticationError
+from lai.domain.tenancy import (
+    OidcTenantConfig,
+    OidcTenantMode,
+    normalize_issuer_url,
+    normalize_oidc_identifier,
+)
 from lai.observability.logging import get_component_logger
 from lai.ports.auth import AuthProviderPort
 from lai.security._jwks import JwksCache, JwksCachePolicy, JwksFetchSpec, fetch_jwks_payload
-from lai.security._oidc_claims import (
-    resolve_oauth_client_id,
-    resolve_principal_identity,
-    resolve_scopes,
-    validate_email_policy,
-    validate_guest_policy,
-)
+from lai.security._oidc_matcher import match_oidc_token
 from lai.security.keys import API_KEY_PREFIX
 
 if TYPE_CHECKING:
     import httpx
+    import jwt
 
 JwksFetcher = Callable[[str], Awaitable[dict[str, Any]]]
 _JWT_PART_COUNT = 3
 
 
 class OidcProviderConfig(StrictModel):
-    """Configuration for OIDC JWT validation and principal mapping."""
+    """Configuration for single- or multi-tenant OIDC JWT validation and principal mapping."""
 
     enabled: bool = False
     issuer_url: str = "https://accounts.google.com"
@@ -62,20 +62,62 @@ class OidcProviderConfig(StrictModel):
     require_email_verified: bool = True
     identity_claims: tuple[str, ...] = ("email", "preferred_username", "upn")
     leeway_seconds: float = Field(default=0.0, ge=0.0)
+    tenants: tuple[OidcTenantConfig, ...] = ()
+    legacy_principal_id: bool | None = None
 
     def resolved_audiences(self) -> tuple[str, ...]:
-        """Return deduplicated, non-empty audiences from audiences and legacy audience."""
-        items = [item.strip() for item in self.audiences if item.strip()]
+        """Return deduplicated, GUID-normalized audiences from audiences and legacy audience."""
+        items = [norm for item in self.audiences if (norm := normalize_oidc_identifier(item))]
         if self.audience is not None:
-            legacy = self.audience.strip()
+            legacy = normalize_oidc_identifier(self.audience)
             if legacy:
                 items.append(legacy)
         return tuple(dict.fromkeys(items))
 
     def resolved_allowed_client_ids(self) -> tuple[str, ...]:
-        """Return deduplicated, non-empty calling OAuth client IDs (azp/appid)."""
+        """Return deduplicated, GUID-normalized calling OAuth client IDs (azp/appid)."""
         return tuple(
-            dict.fromkeys(item.strip() for item in self.allowed_client_ids if item.strip())
+            dict.fromkeys(
+                norm
+                for item in self.allowed_client_ids
+                if (norm := normalize_oidc_identifier(item))
+            )
+        )
+
+    def uses_legacy_principal_id(self) -> bool:
+        """Return True when legacy `oidc:{issuer}:{id}` principal IDs should be emitted."""
+        if self.legacy_principal_id is not None:
+            return self.legacy_principal_id
+        return not self.tenants
+
+    def resolved_tenants(self) -> tuple[OidcTenantConfig, ...]:
+        """Return explicit tenants or synthesize one backward-compatible default tenant."""
+        if self.tenants:
+            return self.tenants
+        if not self.enabled or not self.resolved_audiences():
+            return ()
+        return (
+            OidcTenantConfig(
+                tenant_id="default",
+                enabled=True,
+                mode=OidcTenantMode.USER,
+                external=False,
+                issuer_url=self.issuer_url,
+                jwks_url=self.jwks_url,
+                audiences=self.resolved_audiences(),
+                allowed_client_ids=self.resolved_allowed_client_ids(),
+                allowed_emails=self.allowed_emails,
+                allowed_domains=self.allowed_domains,
+                require_email_verified=self.require_email_verified,
+                allow_guest_users=self.allow_guest_users,
+                identity_claims=self.identity_claims,
+                leeway_seconds=self.leeway_seconds,
+                algorithms=self.algorithms,
+                default_scopes=self.default_scopes,
+                admin_emails=self.admin_emails,
+                admin_roles=self.admin_roles,
+                admin_subjects=self.admin_subjects,
+            ),
         )
 
 
@@ -96,7 +138,7 @@ def _extract_jwt_bearer(credentials: RequestCredentials) -> str | None:
 
 
 class OidcJwtAuthProvider(AuthProviderPort):
-    """Validate OIDC RS256/ES256 ID/access JWTs using TTL-cached JWKS keys."""
+    """Validate single- or multi-tenant OIDC RS256/ES256 JWTs using shared JWKS caches."""
 
     def __init__(
         self,
@@ -109,27 +151,35 @@ class OidcJwtAuthProvider(AuthProviderPort):
         self._config = config
         self._jwks_fetcher = jwks_fetcher
         self._http_client = http_client
-        self._jwks_cache = JwksCache(
-            fetcher=self._fetch_jwks,
-            policy=JwksCachePolicy(
-                ttl_seconds=config.jwks_cache_ttl_seconds,
-                min_refresh_interval_seconds=config.min_jwks_refresh_interval_seconds,
-                can_fetch=True,
-                log_prefix="oidc",
-            ),
-            clock=clock,
-        )
+        self._clock = clock
+        self._jwks_caches: dict[str, JwksCache] = {}
+        self._resolved_tenants: tuple[OidcTenantConfig, ...] = ()
+        self._apply_config(config)
 
     @property
     def name(self) -> str:
         """Return provider identifier."""
         return "oidc"
 
-    def reconfigure(self, config: OidcProviderConfig) -> None:
-        """Update OIDC policy in place, invalidating cached JWKS only if jwks_url changed."""
-        if config.jwks_url != self._config.jwks_url:
-            self._jwks_cache.invalidate()
-        self._config = config
+    @property
+    def tenants(self) -> tuple[OidcTenantConfig, ...]:
+        """Return currently resolved OIDC tenant policies."""
+        return self._resolved_tenants
+
+    def reconfigure(self, config: OidcProviderConfig | Sequence[OidcTenantConfig]) -> None:
+        """Hot-swap OIDC config or tenants in place, retaining JwksCaches for unchanged URLs."""
+        if isinstance(config, OidcProviderConfig):
+            next_cfg = config
+        else:
+            next_tenants = tuple(config)
+            next_cfg = self._config.model_copy(
+                update={
+                    "enabled": bool(next_tenants),
+                    "tenants": next_tenants,
+                    "legacy_principal_id": False,
+                }
+            )
+        self._apply_config(next_cfg)
 
     def supports(self, credentials: RequestCredentials) -> bool:
         """Return True when OIDC is enabled and credentials carry a 3-part JWT."""
@@ -138,13 +188,12 @@ class OidcJwtAuthProvider(AuthProviderPort):
         return _extract_jwt_bearer(credentials) is not None
 
     async def authenticate(self, credentials: RequestCredentials) -> AuthPrincipal:
-        """Verify JWT signature and OIDC claims, returning an AuthPrincipal."""
+        """Verify JWT signature and multi-tenant OIDC claims, returning an AuthPrincipal."""
         if not self._config.enabled:
             msg = "OIDC authentication is disabled."
             raise AuthenticationError(msg)
 
-        audiences = self._config.resolved_audiences()
-        if not audiences:
+        if not self._config.tenants and not self._config.resolved_audiences():
             get_component_logger("security").warning(
                 "oidc_auth_failed", reason="missing_audiences_config"
             )
@@ -159,119 +208,68 @@ class OidcJwtAuthProvider(AuthProviderPort):
             msg = "Missing or malformed OIDC JWT."
             raise AuthenticationError(msg)
 
-        alg, kid = self._read_unverified_header(token)
-        signing_key = await self._resolve_signing_key(kid)
-        claims = self._decode_and_verify(token, signing_key, alg, audiences)
-
-        subject = claims.get("sub")
-        if not isinstance(subject, str) or not subject.strip():
-            get_component_logger("security").warning("oidc_auth_failed", reason="missing_subject")
-            msg = "OIDC token missing subject claim."
-            raise AuthenticationError(msg)
-
-        resolved_client_id = resolve_oauth_client_id(
-            claims,
-            audiences=audiences,
-            allowed_client_ids=self._config.resolved_allowed_client_ids(),
-        )
-        issuer = claims.get("iss")
-        issuer_str = (
-            issuer.strip()
-            if isinstance(issuer, str) and issuer.strip()
-            else self._config.issuer_url
-        )
-        validate_guest_policy(self._config, claims, issuer=issuer_str)
-        email = validate_email_policy(self._config, claims)
-        identity_key = resolve_principal_identity(claims)
-        scopes = resolve_scopes(self._config, claims, email=email, identity_key=identity_key)
-
-        return AuthPrincipal(
-            principal_id=f"oidc:{issuer_str.rstrip('/')}:{identity_key}",
-            auth_method=AuthMethod.OIDC,
-            scopes=scopes,
-            email=email,
-            issuer=issuer_str,
-            subject=subject.strip(),
-            oauth_client_id=resolved_client_id,
+        return await match_oidc_token(
+            token,
+            tenants=self._resolved_tenants,
+            key_resolver=self._resolve_signing_key,
+            legacy_principal_id=self._config.uses_legacy_principal_id(),
         )
 
-    def _read_unverified_header(self, token: str) -> tuple[str, str | None]:
-        """Parse JWT header and enforce allowed asymmetric algorithms."""
-        try:
-            header = jwt.get_unverified_header(token)
-        except jwt.PyJWTError as exc:
-            get_component_logger("security").warning(
-                "oidc_auth_failed", reason="invalid_jwt_header", error=str(exc)
+    def _apply_config(self, config: OidcProviderConfig) -> None:
+        """Resolve tenants and synchronize JwksCaches keyed by normalized jwks_url."""
+        self._config = config
+        self._resolved_tenants = config.resolved_tenants()
+
+        active_urls: dict[str, str] = {}
+        for tenant in self._resolved_tenants:
+            norm_url = normalize_issuer_url(tenant.jwks_url)
+            if norm_url and norm_url not in active_urls:
+                active_urls[norm_url] = tenant.jwks_url.strip()
+
+        for stale_url in list(self._jwks_caches):
+            if stale_url not in active_urls:
+                del self._jwks_caches[stale_url]
+
+        for norm_url, fetch_url in active_urls.items():
+            if norm_url not in self._jwks_caches:
+                self._jwks_caches[norm_url] = self._build_jwks_cache(fetch_url)
+
+    def _build_jwks_cache(self, jwks_url: str) -> JwksCache:
+        """Construct a JwksCache bound to a specific JWKS URL."""
+
+        async def _fetch() -> dict[str, Any]:
+            return await fetch_jwks_payload(
+                JwksFetchSpec(
+                    url=jwks_url,
+                    timeout_seconds=self._config.jwks_timeout_seconds,
+                    label="OIDC",
+                    log_prefix="oidc",
+                ),
+                http_client=self._http_client,
+                custom_fetcher=self._jwks_fetcher,
             )
-            msg = f"Invalid OIDC token header: {exc}"
-            raise AuthenticationError(msg) from exc
 
-        alg = header.get("alg")
-        if not isinstance(alg, str) or alg not in self._config.algorithms:
-            get_component_logger("security").warning(
-                "oidc_auth_failed", reason="unsupported_alg", alg=str(alg)
-            )
-            msg = f"Unsupported OIDC JWT algorithm: {alg!r}"
-            raise AuthenticationError(msg)
+        return JwksCache(
+            fetcher=_fetch,
+            policy=JwksCachePolicy(
+                ttl_seconds=self._config.jwks_cache_ttl_seconds,
+                min_refresh_interval_seconds=self._config.min_jwks_refresh_interval_seconds,
+                can_fetch=True,
+                log_prefix="oidc",
+            ),
+            clock=self._clock,
+        )
 
-        raw_kid = header.get("kid")
-        kid = raw_kid if isinstance(raw_kid, str) and raw_kid else None
-        return alg, kid
-
-    async def _resolve_signing_key(self, kid: str | None) -> jwt.PyJWK:
-        """Resolve signing key from cached JWKS, refreshing on expiry/unknown kid with cooldown."""
-        return await self._jwks_cache.resolve_key(
+    async def _resolve_signing_key(
+        self,
+        tenant: OidcTenantConfig,
+        kid: str | None,
+    ) -> jwt.PyJWK:
+        """Resolve signing key from the shared JwksCache for tenant.jwks_url."""
+        norm_url = normalize_issuer_url(tenant.jwks_url)
+        cache = self._jwks_caches[norm_url]
+        return await cache.resolve_key(
             kid,
             error_prefix="Invalid OIDC JWK",
             missing_key_message="No matching JWKS key found for token.",
         )
-
-    async def _fetch_jwks(self) -> dict[str, Any]:
-        """Fetch JWKS JSON from configured URL, logging timeouts as TIMEOUT alerts."""
-        return await fetch_jwks_payload(
-            JwksFetchSpec(
-                url=self._config.jwks_url,
-                timeout_seconds=self._config.jwks_timeout_seconds,
-                label="OIDC",
-                log_prefix="oidc",
-            ),
-            http_client=self._http_client,
-            custom_fetcher=self._jwks_fetcher,
-        )
-
-    def _decode_and_verify(
-        self,
-        token: str,
-        signing_key: jwt.PyJWK,
-        algorithm: str,
-        audiences: tuple[str, ...],
-    ) -> dict[str, Any]:
-        """Verify signature, exp, iss, sub, and aud using PyJWT."""
-        if not audiences:
-            msg = "OIDC authentication requires at least one configured audience."
-            raise AuthenticationError(msg)
-        try:
-            return jwt.decode(
-                token,
-                signing_key.key,
-                algorithms=[algorithm],
-                issuer=self._config.issuer_url,
-                audience=list(audiences),
-                leeway=self._config.leeway_seconds,
-                options={
-                    "verify_signature": True,
-                    "verify_exp": True,
-                    "verify_iss": True,
-                    "verify_aud": True,
-                    "require": ["exp", "iss", "sub", "aud"],
-                },
-            )
-        except jwt.PyJWTError as exc:
-            get_component_logger("security").warning(
-                "oidc_auth_failed",
-                reason="jwt_verification_failed",
-                error=str(exc),
-                exception_type=type(exc).__name__,
-            )
-            msg = f"OIDC JWT verification failed: {exc}"
-            raise AuthenticationError(msg) from exc

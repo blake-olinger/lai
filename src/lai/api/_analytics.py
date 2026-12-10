@@ -28,16 +28,28 @@ def extract_route_template(scope: Scope) -> str:
     return _UNMATCHED_ROUTE
 
 
-def extract_principal_ids(scope: Scope) -> tuple[str | None, str | None]:
-    """Extract opaque (principal_id, oauth_client_id) from ASGI scope state if authenticated."""
+def extract_principal_ids(scope: Scope) -> tuple[str | None, str | None, str | None]:
+    """Extract opaque (tenant_id, principal_id, oauth_client_id) from ASGI scope state."""
     raw_state = scope.get("state")
     if not isinstance(raw_state, dict):
-        return None, None
+        return None, None, None
     state = cast("dict[str, object]", raw_state)
     principal = state.get("principal")
     if isinstance(principal, AuthPrincipal):
-        return principal.principal_id, principal.oauth_client_id
-    return None, None
+        return principal.tenant_id, principal.principal_id, principal.oauth_client_id
+    return None, None, None
+
+
+def extract_post_header_error_status(scope: Scope) -> int | None:
+    """Return post-header streaming error HTTP status from ASGI scope state, if recorded."""
+    raw_state = scope.get("state")
+    if not isinstance(raw_state, dict):
+        return None
+    state = cast("dict[str, object]", raw_state)
+    raw_status = state.get("post_header_error_status")
+    if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+        return raw_status
+    return None
 
 
 async def record_http_analytics(  # noqa: PLR0913
@@ -47,6 +59,7 @@ async def record_http_analytics(  # noqa: PLR0913
     route: str,
     status_code: int | None,
     duration_ms: float,
+    tenant_id: str | None = None,
     principal_id: str | None,
     oauth_client_id: str | None,
 ) -> None:
@@ -66,6 +79,7 @@ async def record_http_analytics(  # noqa: PLR0913
         route=route,
         status_code=status_code,
         duration_ms=max(0.0, duration_ms),
+        tenant_id=tenant_id,
         principal_id=principal_id,
         oauth_client_id=oauth_client_id,
     )
@@ -93,6 +107,7 @@ async def record_turn_tokens(
 
     record = TokenUsageRecord(
         principal_id=principal.principal_id,
+        tenant_id=principal.tenant_id,
         oauth_client_id=principal.oauth_client_id,
         prompt_tokens=usage.prompt_tokens,
         completion_tokens=usage.completion_tokens,

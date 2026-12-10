@@ -18,8 +18,13 @@ from lai.api._streaming import (
     format_orchestrator_sse,
     guard_orchestrator_sse_frames,
     prime_sse_stream,
+    record_post_header_error_status,
 )
-from lai.api._tenancy import is_admin_principal, require_accessible_approval
+from lai.api._tenancy import (
+    check_inference_queue_capacity,
+    is_admin_principal,
+    require_accessible_approval,
+)
 from lai.api.deps import (
     AppServices,
     get_services,
@@ -35,6 +40,7 @@ from lai.api.schemas.tools import (
 from lai.domain.auth import ApiScope, AuthPrincipal
 from lai.domain.chat import Message, MessageRole, TurnOutput
 from lai.domain.errors import AuthorizationError, GuardrailBlockedError, ValidationFailedError
+from lai.domain.scheduler import JobPriority
 from lai.domain.tools import ApprovalStatus, ToolApprovalRecord, ToolResult
 from lai.observability.logging import get_request_id
 from lai.scheduler import await_or_keepalive_json
@@ -149,6 +155,14 @@ async def submit_tool_result(
             details={"client_app_id": client_app.id, "project_id": existing.project_id},
         )
 
+    await check_inference_queue_capacity(
+        services,
+        principal=principal,
+        project_id=existing.project_id,
+        session_id=existing.session_id,
+        priority=JobPriority.APPROVAL_RESUME,
+    )
+
     raw_result = ToolResult(
         tool_name=existing.tool_name,
         success=body.success,
@@ -163,6 +177,7 @@ async def submit_tool_result(
             raw_result,
             principal_id=principal.principal_id,
             is_admin=is_admin_principal(principal),
+            tenant_id=principal.tenant_id,
         )
     except GuardrailBlockedError as exc:
         policy = exc.violated_policy or "policy"
@@ -184,6 +199,8 @@ async def submit_tool_result(
             )
         raise
     updated_approval = (await services.tool_audit_repo.get_approval(approval_id)) or existing
+
+    on_error_status = record_post_header_error_status(request)
 
     if body.stream:
         primed = await prime_sse_stream(
@@ -207,7 +224,10 @@ async def submit_tool_result(
             "X-Accel-Buffering": "no",
         }
         return StreamingResponse(
-            guard_orchestrator_sse_frames(format_orchestrator_sse(primed.events)),
+            guard_orchestrator_sse_frames(
+                format_orchestrator_sse(primed.events),
+                on_error_status=on_error_status,
+            ),
             media_type="text/event-stream",
             headers=headers,
         )
@@ -222,7 +242,11 @@ async def submit_tool_result(
         threshold_seconds=services.settings.json_keepalive_threshold_seconds,
         interval_seconds=services.settings.keepalive_interval_seconds,
         is_disconnected=request.is_disconnected,
-        error_serializer=lambda exc: serialize_post_header_error_json(exc, request_id=req_id),
+        error_serializer=lambda exc: serialize_post_header_error_json(
+            exc,
+            request_id=req_id,
+            on_error_status=on_error_status,
+        ),
     )
     if isinstance(outcome, TurnOutput):
         headers = build_guardrail_headers(

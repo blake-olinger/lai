@@ -136,15 +136,22 @@ def test_fair_queue_two_level_round_robin_and_principal_quota_boundaries() -> No
 async def test_deps_loopback_cf_ip_and_middleware_security_headers() -> None:
     """Verify loopback-only CF-Connecting-IP rate-limit keys and SSE Cache-Control preservation."""
     seen_ip_keys: list[str] = []
-    seen_user_keys: list[str] = []
+    seen_user_calls: list[tuple[str, str, int, int]] = []
 
     class _IpLimiter:
         async def acquire(self, key: str) -> None:
             seen_ip_keys.append(key)
 
     class _UserLimiter:
-        async def acquire(self, key: str) -> None:
-            seen_user_keys.append(key)
+        async def acquire_two_tier(
+            self,
+            user_key: str,
+            tenant_key: str,
+            *,
+            user_rpm: int,
+            tenant_rpm: int,
+        ) -> None:
+            seen_user_calls.append((user_key, tenant_key, user_rpm, tenant_rpm))
 
     class _AuthStub:
         async def authenticate(self, _creds: RequestCredentials) -> AuthPrincipal:
@@ -198,7 +205,7 @@ async def test_deps_loopback_cf_ip_and_middleware_security_headers() -> None:
         "ip:10.0.0.5",
         "ip:unknown",
     ]
-    assert seen_user_keys == ["u1"] * 6
+    assert seen_user_calls == [("u1", "default", 120, 1200)] * 6
 
     async def _run_mw(preset: list[tuple[bytes, bytes]]) -> dict[bytes, bytes]:
         sent: list[Message] = []

@@ -61,12 +61,21 @@ class ClientAppRepositoryPort(Protocol):
         """Fetch a client application record by ID."""
         ...
 
-    async def get_by_oauth_client_id(self, oauth_client_id: str) -> ClientAppRecord | None:
-        """Fetch a client application record by its bound OAuth client ID."""
+    async def get_by_oauth_client_id(
+        self,
+        oauth_client_id: str,
+        *,
+        tenant_id: str = "default",
+    ) -> ClientAppRecord | None:
+        """Fetch a client application record by its bound OAuth client ID within a tenant."""
         ...
 
     async def list_all(self) -> list[ClientAppRecord]:
         """List all persisted client application records."""
+        ...
+
+    async def list_for_tenant(self, tenant_id: str) -> list[ClientAppRecord]:
+        """List persisted client application records scoped to a specific tenant."""
         ...
 
     async def touch_last_used(self, app_id: str, used_at: datetime) -> None:
@@ -105,6 +114,30 @@ class ProjectRepositoryPort(Protocol):
 
     async def count_for_owner(self, owner_principal_id: str) -> int:
         """Count projects owned by a specific principal."""
+        ...
+
+    async def list_for_tenant(
+        self,
+        tenant_id: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[Project]:
+        """List projects belonging to a specific tenant."""
+        ...
+
+    async def count_for_tenant(self, tenant_id: str) -> int:
+        """Count projects belonging to a specific tenant."""
+        ...
+
+    async def create_with_quota(
+        self,
+        project: Project,
+        *,
+        max_for_owner: int | None = None,
+        max_for_tenant: int | None = None,
+    ) -> Project:
+        """Atomically verify owner and tenant project quotas before persisting project."""
         ...
 
     async def delete(self, project_id: str) -> bool:
@@ -211,6 +244,22 @@ class FileRepositoryPort(Protocol):
 
     async def sum_bytes_for_owner(self, owner_principal_id: str) -> int:
         """Return total file bytes stored across projects owned by a principal."""
+        ...
+
+    async def sum_bytes_for_tenant(self, tenant_id: str) -> int:
+        """Return total file bytes stored across projects belonging to a tenant."""
+        ...
+
+    async def create_file_with_quota(
+        self,
+        record: FileRecord,
+        *,
+        owner_principal_id: str,
+        tenant_id: str,
+        max_bytes_for_owner: int | None = None,
+        max_bytes_for_tenant: int | None = None,
+    ) -> FileRecord:
+        """Atomically verify owner and tenant storage quotas before persisting record."""
         ...
 
 

@@ -93,12 +93,42 @@ def test_client_app_security_generation_hashing_and_is_active() -> None:
     )
     assert rec.id.startswith(CLIENT_APP_ID_PREFIX)
     assert rec.name == "Desktop Helper"
+    assert rec.tenant_id == "default"
     assert rec.oauth_client_id == "google-desktop-cid"
     assert not hasattr(rec, "secret_prefix")
     assert not hasattr(rec, "secret_hash")
     assert rec.allowed_tiers == (PermissionTier.READ, PermissionTier.EXEC)
     assert rec.allowed_project_ids == ("prj_1", "prj_2")
     assert rec.registered_tools[0].execution_target is ToolExecutionTarget.CLIENT
+
+    # Tenant scoping and GUID normalization (RFC 4122 GUIDs lowercased; Google CIDs case-preserved)
+    entra_app = build_client_app(
+        "Entra BFF",
+        oauth_client_id="  AAAAAAAA-BBBB-4444-8888-CCCCCCCCCCCC  ",
+        tenant_id="acme.prod-1",
+    )
+    assert entra_app.tenant_id == "acme.prod-1"
+    assert entra_app.oauth_client_id == "aaaaaaaa-bbbb-4444-8888-cccccccccccc"
+
+    api_uri_app = build_client_app(
+        "Entra API URI",
+        oauth_client_id="  API://AAAAAAAA-BBBB-4444-8888-CCCCCCCCCCCC/User.Read  ",
+        tenant_id="acme-test",
+    )
+    assert api_uri_app.tenant_id == "acme-test"
+    assert api_uri_app.oauth_client_id == "api://aaaaaaaa-bbbb-4444-8888-cccccccccccc/User.Read"
+
+    google_case_app = build_client_app(
+        "Google Case",
+        oauth_client_id="  999-AbCdEf.apps.googleusercontent.com  ",
+        tenant_id="operator-google",
+    )
+    assert google_case_app.oauth_client_id == "999-AbCdEf.apps.googleusercontent.com"
+
+    for bad_tenant in ("", "   ", "AcmeProd", " acme ", "bad/tenant", "bad:tenant"):
+        with pytest.raises(ValidationFailedError) as exc_tid:
+            build_client_app("bad-tenant", oauth_client_id="cid-1", tenant_id=bad_tenant)
+        assert exc_tid.value.details == {"field": "tenant_id"}
 
     assert rec.is_active(now=now) is True
     assert rec.is_active(now=now + timedelta(days=7)) is False
@@ -200,6 +230,89 @@ def test_cli_apps_create_list_revoke_and_errors(tmp_path: Path) -> None:
         cli_app, ["apps", "revoke", "app_missing", "--db-path", str(db_path)]
     )
     assert res_missing.exit_code == 1
+
+
+def test_cli_apps_tenant_id_create_list_filter_and_validation(tmp_path: Path) -> None:
+    """Verify `lai apps create --tenant-id` and `lai apps list --tenant-id` filtering."""
+    runner = CliRunner()
+    db_path = tmp_path / "tenant_apps.db"
+
+    res_bad_tid = runner.invoke(
+        cli_app,
+        [
+            "apps",
+            "create",
+            "--db-path",
+            str(db_path),
+            "--name",
+            "bad-tenant",
+            "--oauth-client-id",
+            "cid-shared",
+            "--tenant-id",
+            "Bad:Tenant",
+        ],
+    )
+    assert res_bad_tid.exit_code == 1
+    assert "validation_failed" in res_bad_tid.output
+
+    # Same oauth_client_id can be registered cleanly under two separate tenants
+    res_t1 = runner.invoke(
+        cli_app,
+        [
+            "apps",
+            "create",
+            "--db-path",
+            str(db_path),
+            "--name",
+            "bff-test",
+            "--oauth-client-id",
+            "AAAAAAAA-BBBB-4444-8888-CCCCCCCCCCCC",
+            "--tenant-id",
+            "acme-test",
+        ],
+    )
+    assert res_t1.exit_code == 0, res_t1.output
+    assert "tenant_id=acme-test" in res_t1.output
+    assert "oauth_client_id=aaaaaaaa-bbbb-4444-8888-cccccccccccc" in res_t1.output
+
+    res_t2 = runner.invoke(
+        cli_app,
+        [
+            "apps",
+            "create",
+            "--db-path",
+            str(db_path),
+            "--name",
+            "bff-prod",
+            "--oauth-client-id",
+            "AAAAAAAA-BBBB-4444-8888-CCCCCCCCCCCC",
+            "--tenant-id",
+            "acme-prod",
+        ],
+    )
+    assert res_t2.exit_code == 0, res_t2.output
+    assert "tenant_id=acme-prod" in res_t2.output
+
+    res_all = runner.invoke(cli_app, ["apps", "list", "--db-path", str(db_path)])
+    assert res_all.exit_code == 0
+    all_lines = res_all.output.strip().splitlines()
+    assert len(all_lines) == 2
+    assert any("\tacme-test\tbff-test\t" in row for row in all_lines)
+    assert any("\tacme-prod\tbff-prod\t" in row for row in all_lines)
+
+    res_prod = runner.invoke(
+        cli_app, ["apps", "list", "--db-path", str(db_path), "--tenant-id", "acme-prod"]
+    )
+    assert res_prod.exit_code == 0
+    prod_lines = res_prod.output.strip().splitlines()
+    assert len(prod_lines) == 1
+    assert "\tacme-prod\tbff-prod\t" in prod_lines[0]
+
+    res_none = runner.invoke(
+        cli_app, ["apps", "list", "--db-path", str(db_path), "--tenant-id", "unknown-tenant"]
+    )
+    assert res_none.exit_code == 0
+    assert "No client apps found." in res_none.output
 
 
 async def test_admin_client_apps_router_and_schemas(tmp_path: Path) -> None:

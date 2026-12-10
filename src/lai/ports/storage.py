@@ -100,12 +100,17 @@ class VectorStorePort(Protocol):
 class IngestionPipelinePort(Protocol):
     """End-to-end file upload, parsing, chunking, and indexing contract."""
 
-    async def ingest_upload(
+    async def ingest_upload(  # noqa: PLR0913
         self,
         project_id: str,
         filename: str,
         content_type: str,
         stream: AsyncIterator[bytes],
+        *,
+        owner_principal_id: str | None = None,
+        tenant_id: str | None = None,
+        max_bytes_for_owner: int | None = None,
+        max_bytes_for_tenant: int | None = None,
     ) -> FileRecord:
         """Stream, parse, chunk, and index an uploaded file."""
         ...

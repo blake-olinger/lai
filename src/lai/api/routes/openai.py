@@ -15,8 +15,9 @@ from lai.api._streaming import (
     build_guardrail_headers,
     guard_openai_sse_frames,
     prime_sse_stream,
+    record_post_header_error_status,
 )
-from lai.api._tenancy import require_project_files
+from lai.api._tenancy import check_inference_queue_capacity, require_project_files
 from lai.api.deps import AppServices, get_services, require_scope_dep
 from lai.api.errors import serialize_post_header_error_json
 from lai.api.routes._openai_helpers import (
@@ -152,6 +153,14 @@ async def create_openai_chat_completion(  # noqa: PLR0913, PLR0917
         model_name=resolved_model_name,
     )
 
+    await check_inference_queue_capacity(
+        services,
+        principal=principal,
+        project_id=project_id,
+        session_id=session_id,
+    )
+    on_error_status = record_post_header_error_status(request)
+
     if body.stream:
         primed = await prime_sse_stream(
             track_turn_stream(
@@ -172,7 +181,10 @@ async def create_openai_chat_completion(  # noqa: PLR0913, PLR0917
             "X-Accel-Buffering": "no",
         }
         return StreamingResponse(
-            guard_openai_sse_frames(format_openai_sse(primed.events, meta)),
+            guard_openai_sse_frames(
+                format_openai_sse(primed.events, meta),
+                on_error_status=on_error_status,
+            ),
             media_type="text/event-stream",
             headers=headers,
         )
@@ -190,7 +202,11 @@ async def create_openai_chat_completion(  # noqa: PLR0913, PLR0917
         serializer=lambda output: (
             build_completion_response(output, meta).model_dump_json().encode("utf-8")
         ),
-        error_serializer=lambda exc: serialize_post_header_error_json(exc, request_id=req_id),
+        error_serializer=lambda exc: serialize_post_header_error_json(
+            exc,
+            request_id=req_id,
+            on_error_status=on_error_status,
+        ),
     )
     if isinstance(outcome, TurnOutput):
         payload = build_completion_response(outcome, meta)

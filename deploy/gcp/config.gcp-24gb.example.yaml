@@ -1,0 +1,245 @@
+# LAI Production Ubuntu VM Configuration Overlay (GCP g2-standard-16 NVIDIA L4 24 GB + Cloudflare Named Tunnel)
+# Install at: /etc/lai/config.yaml (chmod 0640, chown root:lai)
+# Store all secrets in /etc/lai/lai.env (chmod 0640, chown root:lai), never in YAML:
+#   # Discord webhook alerting (WebhookAlertSink sends both `content` and `text` fields):
+#   LAI_LOGGING__ALERT_WEBHOOK_URL=https://discord.com/api/webhooks/<WEBHOOK_ID>/<WEBHOOK_TOKEN>
+#   # Outbound port-587 STARTTLS SMTP alerting (Gmail App Password, M365, Mailgun, Postmark, etc.):
+#   LAI_LOGGING__ALERT_SMTP__PASSWORD=<SMTP_APP_PASSWORD>
+
+host: "127.0.0.1"
+port: 8400
+llama_host: "127.0.0.1"
+llama_port: 8081
+
+# Ubuntu FHS paths provisioned by deploy/systemd/install-ubuntu.sh
+data_dir: "/var/lib/lai/data"
+models_dir: "/var/lib/lai/models"
+bin_dir: "/var/lib/lai/bin"
+
+# Cloudflare Named Tunnel Free/Pro plans enforce a 100 MiB per-request body limit.
+max_upload_bytes: 104857600
+direct_file_budget_tokens: 12000
+map_window_tokens: 9000
+map_window_overlap_tokens: 300
+max_queued_jobs: 64
+keepalive_interval_seconds: 10.0
+json_keepalive_threshold_seconds: 20.0
+
+# Two-tier per-user and per-tenant quotas & rate limits (enforced for all non-admin principals)
+rate_limit_rpm: 120
+tenant_rate_limit_rpm: 1200
+ip_rate_limit_rpm: 2400
+
+max_projects_per_principal: 10
+max_storage_bytes_per_principal: 1073741824 # 1 GiB
+max_queued_jobs_per_principal: 4
+
+max_projects_per_tenant: 200
+max_storage_bytes_per_tenant: 10737418240 # 10 GiB
+max_queued_jobs_per_tenant: 32
+
+cors_allowed_origins:
+  - "https://ai.operator.example.com"
+
+auth_providers:
+  - "api_key"
+  - "oidc"
+
+oidc_enabled: true
+
+# Boot-locked OIDC issuer allowlist: live Admin API (PATCH/PUT/DELETE /v1/system/config/oidc*)
+# can only activate or mutate tenants whose issuer_url belongs to this boot-pinned set.
+allowed_oidc_issuers:
+  - "https://accounts.google.com"
+  - "https://login.microsoftonline.com/<CUSTOMER_TEST_TENANT_ID>/v2.0"
+  - "https://login.microsoftonline.com/<CUSTOMER_PROD_TENANT_ID>/v2.0"
+
+# Native 1..N multi-issuer OIDC tenants:
+# Best practice: keep human interactive logins (`mode: "user"`) and M2M service principals
+# (`mode: "spn"`) in separate tenant entries so SPN sub-user isolation (`X-LAI-End-User-Id` /
+# OpenAI `user`) is unconditional for backend-for-frontend (BFF) callers.
+oidc_tenants:
+  # 1. Operator human workspace via Google OIDC (`preset: "google"` auto-populates issuer/JWKS URLs)
+  - tenant_id: "operator-google"
+    enabled: true
+    preset: "google"
+    mode: "user"
+    external: false
+    audiences:
+      - "<OPERATOR_GOOGLE_OAUTH_CLIENT_ID>"
+    allowed_emails:
+      - "operator@example.com"
+    require_email_verified: true
+    admin_emails:
+      - "operator@example.com"
+    default_scopes:
+      - "projects:read"
+      - "projects:write"
+      - "files:read"
+      - "files:write"
+      - "chat:read"
+      - "chat:write"
+      - "tools:safe"
+
+  # 2. Customer Test M2M Service Principal (Microsoft Entra ID v2.0 client_credentials)
+  # `external: true` is boot-locked: this tenant can never hold ApiScope.ADMIN or admin_* allowlists.
+  # Every user-data request must supply `X-LAI-End-User-Id` (or OpenAI `user` on /v1/chat/completions).
+  - tenant_id: "customer-test-spn"
+    enabled: true
+    mode: "spn"
+    external: true
+    issuer_url: "https://login.microsoftonline.com/<CUSTOMER_TEST_TENANT_ID>/v2.0"
+    jwks_url: "https://login.microsoftonline.com/<CUSTOMER_TEST_TENANT_ID>/discovery/v2.0/keys"
+    audiences:
+      - "api://<CUSTOMER_TEST_LAI_API_APP_ID>"
+    allowed_subjects:
+      - "<CUSTOMER_TEST_SPN_ENTERPRISE_APP_OID>"
+    allowed_client_ids:
+      - "<CUSTOMER_TEST_BFF_APP_CLIENT_ID>"
+    default_scopes:
+      - "projects:read"
+      - "projects:write"
+      - "files:read"
+      - "files:write"
+      - "chat:read"
+      - "chat:write"
+      - "tools:safe"
+    role_scopes:
+      LAI.Tools.Exec:
+        - "tools:exec"
+      LAI.Tools.Approve:
+        - "tools:approve"
+
+  # 3. Customer Production M2M Service Principal (Microsoft Entra ID v2.0 client_credentials)
+  - tenant_id: "customer-prod-spn"
+    enabled: true
+    mode: "spn"
+    external: true
+    issuer_url: "https://login.microsoftonline.com/<CUSTOMER_PROD_TENANT_ID>/v2.0"
+    jwks_url: "https://login.microsoftonline.com/<CUSTOMER_PROD_TENANT_ID>/discovery/v2.0/keys"
+    audiences:
+      - "api://<CUSTOMER_PROD_LAI_API_APP_ID>"
+    allowed_subjects:
+      - "<CUSTOMER_PROD_SPN_ENTERPRISE_APP_OID>"
+    allowed_client_ids:
+      - "<CUSTOMER_PROD_BFF_APP_CLIENT_ID>"
+    default_scopes:
+      - "projects:read"
+      - "projects:write"
+      - "files:read"
+      - "files:write"
+      - "chat:read"
+      - "chat:write"
+      - "tools:safe"
+    role_scopes:
+      LAI.Tools.Exec:
+        - "tools:exec"
+      LAI.Tools.Approve:
+        - "tools:approve"
+
+# Boot-locked Cloudflare Named Tunnel edge topology:
+# cloudflared forwards exclusively to 127.0.0.1:8400; runtime API cannot weaken proxy trust headers.
+edge_mode: "cloudflare_tunnel"
+trust_cloudflare_headers: true
+trusted_proxy_cidrs: []
+proxy_ip_header: "cf-connecting-ip"
+
+# Optional Cloudflare Access JWT verification at the tunnel edge (loopback admin access stays exempt)
+cf_access_enabled: false
+cf_access_exempt_loopback: true
+cf_access_team_domain: null
+cf_access_aud: null
+
+# 24 GB GPU profile: all MoE experts on GPU (`cpu_moe_layers: 0`) with 20,480 MiB VRAM + CUDA >= 12.8 startup gate.
+# Passes ECC-enabled GCP NVIDIA L4 (~23,034 MiB); rejects fractional GPUs and unsupported drivers at startup.
+default_model_profile: "gemma4-26b-a4b-24gb"
+custom_profiles: {}
+
+# Boot-only GGUF supply-chain integrity and allowlist enforcement
+model_integrity:
+  strict_allowlist: true
+  verify_sha256_on_startup: true
+  allowed_hf_repos:
+    - "unsloth/gemma-4-26B-A4B-it-GGUF"
+    - "QuantFactory/shieldgemma-2b-GGUF"
+  approved_model_sha256s: []
+
+# Boot-locked CPU-only ShieldGemma-2B ingress + buffered egress safety guardrails
+# Subprocess runs with CUDA_VISIBLE_DEVICES="" so it never touches the 24 GB L4 GPU.
+guardrails:
+  enabled: true
+  output_mode: "buffered"
+  allow_runtime_disable: false
+  max_violation_threshold: 0.95
+  block_mode: "refusal_message"
+  refusal_text: "I cannot fulfill this request because the content was flagged by the safety guardrail policy."
+  host: "127.0.0.1"
+  port: 8082
+  hf_repo: "QuantFactory/shieldgemma-2b-GGUF"
+  fallback_hf_repo: "mradermacher/shieldgemma-2b-GGUF"
+  hf_filename: "shieldgemma-2b.Q4_K_M.gguf"
+  ctx_size: 8192
+  parallel_slots: 1
+  timeout_seconds: 30.0
+  violation_threshold: 0.80
+  fail_open: false
+  allow_cache_max_entries: 2048
+  max_queued_evaluations: 64
+  max_logged_prompt_chars: 2000
+
+# Structured 24h rotating JSONL logs + Discord webhook + port-587 STARTTLS SMTP crash/error alerting
+logging:
+  log_dir: "/var/log/lai"
+  level: "INFO"
+  json_console: true
+  enable_file_logs: true
+  rotation_when: "midnight"
+  rotation_interval: 1
+  retention_days: 30
+  error_retention_days: 90
+  compress_rotated: true
+  alert_cooldown_seconds: 60.0
+  alert_on_timeouts: true
+  alert_on_errors: true
+  # Discord/Slack webhook sink: set LAI_LOGGING__ALERT_WEBHOOK_URL in /etc/lai/lai.env
+  # (never commit webhook secrets to YAML). Receives SUBPROCESS_CRASH, SECURITY_ALERT, and ERROR/CRITICAL events.
+  alert_webhook_url: null
+  alert_webhook_enabled: true
+  alert_webhook_min_severity: "error"
+  alert_webhook_categories: []
+  # Outbound port-587 STARTTLS SMTP sink (e.g. smtp.gmail.com, smtp.office365.com, smtp.mailgun.org)
+  # Set password via LAI_LOGGING__ALERT_SMTP__PASSWORD in /etc/lai/lai.env.
+  alert_smtp:
+    enabled: false
+    host: "smtp.gmail.com"
+    port: 587
+    tls_mode: "starttls"
+    username: "lai-alerts@example.com"
+    password: null # Set via LAI_LOGGING__ALERT_SMTP__PASSWORD in /etc/lai/lai.env
+    from_address: "lai-alerts@example.com"
+    to_addresses:
+      - "operator@example.com"
+    # Falls back to non-external tenants' admin_emails when to_addresses is empty
+    use_admin_emails_fallback: true
+    subject_prefix: "[LAI GCP Alert]"
+    timeout_seconds: 10.0
+    min_severity: "error"
+
+analytics:
+  enabled: true
+  retention_days: 180
+
+# Production upgrades default to explicit operator/CI triggers (or opt-in maintenance window)
+updates:
+  enabled: false
+  github_repo: "blake-olinger/lai"
+  releases_dir: "/opt/lai/releases"
+  current_symlink: "/opt/lai/current"
+  backups_dir: "/var/lib/lai/backups"
+  service_name: "lai.service"
+  health_url: "http://127.0.0.1:8400/v1/health"
+  health_timeout_seconds: 300.0
+  health_poll_interval_seconds: 1.0
+  keep_releases: 3
+  auto_rollback: true
+  allow_prerelease: false

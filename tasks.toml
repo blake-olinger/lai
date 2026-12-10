@@ -2,7 +2,7 @@
 # Intentionally omitted from docker/ci.Dockerfile so task edits never invalidate image layers.
 
 [tool.poe.env]
-LAI_COV_FAIL_UNDER.default = "90"
+LAI_COV_FAIL_UNDER.default = "94"
 LAI_MIN_MUTATION_SCORE.default = "85.0"
 LAI_MUTANT_TIMEOUT.default = "120"
 FORCE_COLOR.default = "1"

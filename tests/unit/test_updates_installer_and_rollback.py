@@ -151,7 +151,9 @@ def test_installer_systemd_unit_and_example_configs() -> None:
     for rel_path in (
         "config/config.example.yaml",
         "deploy/azure/config.azure-prod.example.yaml",
+        "deploy/azure/config.azure-24gb.example.yaml",
         "deploy/cloudflare/config.test.example.yaml",
+        "deploy/gcp/config.gcp-24gb.example.yaml",
     ):
         parsed = yaml.safe_load((_REPO_ROOT / rel_path).read_text(encoding="utf-8"))
         assert float(parsed["updates"]["health_timeout_seconds"]) == 300.0, rel_path

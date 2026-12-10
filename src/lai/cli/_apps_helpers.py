@@ -78,7 +78,10 @@ def echo_app_summary(verb: str, record: ClientAppRecord) -> None:
     """Print a concise summary line pair for a created or updated client application."""
     tier_csv = ",".join(item.value for item in record.allowed_tiers)
     projects_csv = ",".join(record.allowed_project_ids) or "*"
-    typer.echo(f"{verb} client app: id={record.id} oauth_client_id={record.oauth_client_id}")
+    typer.echo(
+        f"{verb} client app: id={record.id} tenant_id={record.tenant_id} "
+        f"oauth_client_id={record.oauth_client_id}"
+    )
     typer.echo(
         f"Allowed tiers: {tier_csv} | Projects: {projects_csv} | "
         f"Tools: {len(record.registered_tools)}"

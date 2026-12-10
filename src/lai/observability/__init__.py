@@ -13,6 +13,7 @@ from lai.observability.logging import (
     reconfigure_observability_alerting,
     reset_request_id,
     set_request_id,
+    set_request_principal_context,
     set_runtime_log_level,
 )
 from lai.observability.rotation import (
@@ -59,6 +60,7 @@ __all__ = [
     "resolve_smtp_recipients",
     "scrub_sensitive_text",
     "set_request_id",
+    "set_request_principal_context",
     "set_runtime_log_level",
     "verify_file_sha256",
 ]

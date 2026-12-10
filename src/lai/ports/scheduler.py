@@ -23,6 +23,10 @@ class SessionGatePort(Protocol):
 class InferenceSpoolerPort(Protocol):
     """Priority-ordered single-slot admission controller for inference calls."""
 
+    async def check_capacity(self, request: LeaseRequest) -> None:
+        """Verify whether request can enter the spooler immediately or wait in queue."""
+        ...
+
     def lease(self, request: LeaseRequest) -> AbstractAsyncContextManager[None]:
         """Acquire the active inference slot according to job priority."""
         ...

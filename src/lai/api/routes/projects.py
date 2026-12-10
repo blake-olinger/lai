@@ -8,7 +8,6 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query, status
 
 from lai.api._tenancy import (
-    enforce_project_quota,
     is_admin_principal,
     require_accessible_project,
 )
@@ -29,15 +28,26 @@ async def create_project(
     principal: Annotated[AuthPrincipal, Depends(require_scope_dep(ApiScope.PROJECTS_WRITE))],
     services: Annotated[AppServices, Depends(get_services)],
 ) -> Project:
-    """Create a new isolated project workspace."""
-    await enforce_project_quota(services, principal)
+    """Create a new isolated project workspace with atomic two-tier quota enforcement."""
     project = Project(
         name=body.name,
         description=body.description,
         default_model_profile=body.default_model_profile,
         owner_principal_id=principal.principal_id,
+        tenant_id=principal.tenant_id,
     )
-    return await services.project_repo.create(project)
+    if is_admin_principal(principal):
+        max_for_owner: int | None = None
+        max_for_tenant: int | None = None
+    else:
+        quotas = services.settings.quotas_for_tenant(principal.tenant_id)
+        max_for_owner = quotas.max_projects_per_user
+        max_for_tenant = quotas.max_projects_per_tenant
+    return await services.project_repo.create_with_quota(
+        project,
+        max_for_owner=max_for_owner,
+        max_for_tenant=max_for_tenant,
+    )
 
 
 @router.get("", response_model=ProjectListResponse)
@@ -46,10 +56,18 @@ async def list_projects(
     services: Annotated[AppServices, Depends(get_services)],
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
+    tenant_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
 ) -> ProjectListResponse:
-    """List workspace projects scoped to the caller (or all projects for admins)."""
+    """List workspace projects scoped to the caller (or filtered by tenant for admins)."""
     if is_admin_principal(principal):
-        items = await services.project_repo.list_all(limit=limit, offset=offset)
+        if tenant_id is not None:
+            items = await services.project_repo.list_for_tenant(
+                tenant_id,
+                limit=limit,
+                offset=offset,
+            )
+        else:
+            items = await services.project_repo.list_all(limit=limit, offset=offset)
     else:
         items = await services.project_repo.list_for_owner(
             principal.principal_id,

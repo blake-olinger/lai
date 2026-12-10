@@ -8,7 +8,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from lai.domain.base import utc_now
-from lai.domain.errors import LaiError, NotFoundError, ValidationFailedError
+from lai.domain.errors import (
+    LaiError,
+    NotFoundError,
+    PayloadTooLargeError,
+    ValidationFailedError,
+)
 from lai.domain.files import (
     CodeFileSummary,
     FileChunk,
@@ -76,6 +81,31 @@ def _chunk_by_kind(
     return chunks, None, None
 
 
+def _validate_quota_params(
+    *,
+    owner_principal_id: str | None,
+    tenant_id: str | None,
+    max_bytes_for_owner: int | None,
+    max_bytes_for_tenant: int | None,
+) -> bool:
+    """Validate quota arguments and return True when atomic quota persistence is required."""
+    if max_bytes_for_owner is not None and not owner_principal_id:
+        msg = "owner_principal_id is required when max_bytes_for_owner is set."
+        raise ValidationFailedError(msg, details={"field": "owner_principal_id"})
+    if max_bytes_for_tenant is not None and not tenant_id:
+        msg = "tenant_id is required when max_bytes_for_tenant is set."
+        raise ValidationFailedError(msg, details={"field": "tenant_id"})
+    return any(
+        value is not None
+        for value in (
+            owner_principal_id,
+            tenant_id,
+            max_bytes_for_owner,
+            max_bytes_for_tenant,
+        )
+    )
+
+
 def _decode_and_chunk(
     record: FileRecord,
     raw_bytes: bytes,
@@ -129,14 +159,25 @@ class LocalIngestionPipeline(IngestionPipelinePort):
         """Return the CPU indexing concurrency semaphore."""
         return self._semaphore
 
-    async def ingest_upload(
+    async def ingest_upload(  # noqa: PLR0913
         self,
         project_id: str,
         filename: str,
         content_type: str,
         stream: AsyncIterator[bytes],
+        *,
+        owner_principal_id: str | None = None,
+        tenant_id: str | None = None,
+        max_bytes_for_owner: int | None = None,
+        max_bytes_for_tenant: int | None = None,
     ) -> FileRecord:
         """Stream upload bytes to blob storage, persist metadata, and index file chunks."""
+        use_quota = _validate_quota_params(
+            owner_principal_id=owner_principal_id,
+            tenant_id=tenant_id,
+            max_bytes_for_owner=max_bytes_for_owner,
+            max_bytes_for_tenant=max_bytes_for_tenant,
+        )
         file_id = new_file_id()
         try:
             blob_path, size_bytes, sha256 = await self._blob_store.write_stream(
@@ -167,20 +208,52 @@ class LocalIngestionPipeline(IngestionPipelinePort):
             kind=initial_kind,
             status=FileStatus.PROCESSING,
         )
+        persisted = await self._persist_initial_file(
+            record,
+            blob_path,
+            use_quota=use_quota,
+            owner_principal_id=owner_principal_id,
+            tenant_id=tenant_id,
+            max_bytes_for_owner=max_bytes_for_owner,
+            max_bytes_for_tenant=max_bytes_for_tenant,
+        )
+        return await self._run_gated_index(persisted)
+
+    async def _persist_initial_file(  # noqa: PLR0913
+        self,
+        record: FileRecord,
+        blob_path: Path,
+        *,
+        use_quota: bool,
+        owner_principal_id: str | None,
+        tenant_id: str | None,
+        max_bytes_for_owner: int | None,
+        max_bytes_for_tenant: int | None,
+    ) -> FileRecord:
+        """Persist initial FileRecord (with atomic quota when enabled) and rollback blob on 413."""
         try:
-            persisted = await self._file_repo.upsert_file(record)
+            if use_quota:
+                return await self._file_repo.create_file_with_quota(
+                    record,
+                    owner_principal_id=owner_principal_id or "",
+                    tenant_id=tenant_id or "default",
+                    max_bytes_for_owner=max_bytes_for_owner,
+                    max_bytes_for_tenant=max_bytes_for_tenant,
+                )
+            return await self._file_repo.upsert_file(record)
+        except PayloadTooLargeError:
+            await self._blob_store.delete_blob(blob_path)
+            raise
         except Exception:
             self._logger.exception(
                 "file_metadata_persist_failed",
-                project_id=project_id,
-                file_id=file_id,
-                filename=filename,
-                size_bytes=size_bytes,
+                project_id=record.project_id,
+                file_id=record.id,
+                filename=record.filename,
+                size_bytes=record.size_bytes,
                 alert_category=AlertCategory.STORAGE_FAILURE.value,
             )
             raise
-
-        return await self._run_gated_index(persisted)
 
     async def reindex_file(self, file_id: str) -> FileRecord:
         """Re-parse, re-chunk, and re-index an existing uploaded project file."""

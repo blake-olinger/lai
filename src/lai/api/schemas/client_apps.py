@@ -18,6 +18,7 @@ class CreateClientAppRequest(StrictModel):
     """Payload for registering a new OIDC-bound client application."""
 
     name: str = Field(min_length=1, max_length=120)
+    tenant_id: str = Field(default="default", min_length=1, max_length=64)
     oauth_client_id: str = Field(min_length=1, max_length=256)
     allowed_tiers: tuple[PermissionTier, ...] = (PermissionTier.READ,)
     registered_tools: tuple[ToolSpec, ...] = ()
@@ -40,6 +41,7 @@ class ClientAppResponse(StrictModel):
 
     id: str = Field(min_length=1)
     name: str = Field(min_length=1, max_length=120)
+    tenant_id: str = Field(default="default", min_length=1, max_length=64)
     oauth_client_id: str = Field(min_length=1, max_length=256)
     allowed_tiers: tuple[PermissionTier, ...]
     registered_tools: tuple[ToolSpec, ...]
@@ -61,6 +63,7 @@ class ClientAppResponse(StrictModel):
         return cls(
             id=record.id,
             name=record.name,
+            tenant_id=record.tenant_id,
             oauth_client_id=record.oauth_client_id,
             allowed_tiers=record.allowed_tiers,
             registered_tools=record.registered_tools,

@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 from fastapi import Depends, Request
 
 from lai.domain.auth import ApiScope, AuthPrincipal, RequestCredentials
-from lai.domain.errors import AuthorizationError, LaiError
+from lai.domain.errors import AuthorizationError, LaiError, ValidationFailedError
+from lai.domain.tenancy import validate_end_user_id
 from lai.inference import GpuTelemetry, query_gpu_telemetry
-from lai.observability.logging import get_component_logger
+from lai.observability.logging import get_component_logger, set_request_principal_context
 from lai.security import TokenBucketRateLimiter, has_effective_scope, require_scope
 
 if TYPE_CHECKING:
@@ -23,6 +25,7 @@ if TYPE_CHECKING:
     from lai.config.settings import LaiSettings
     from lai.domain.guardrails import GuardrailConfig
     from lai.domain.inference import BackendHealth
+    from lai.domain.tenancy import EdgeMode, OidcTenantConfig
     from lai.ports.analytics import RuntimeConfigRepositoryPort, UsageAnalyticsPort
     from lai.ports.auth import AuthenticatorPort
     from lai.ports.guardrails import GuardrailPipelinePort
@@ -87,6 +90,10 @@ class AppServices:
     boot_guardrails_config: GuardrailConfig | None = None
     boot_smtp_host: str | None = None
     boot_smtp_port: int = 587
+    boot_allowed_oidc_issuers: frozenset[str] = field(default_factory=frozenset)
+    boot_allowed_oidc_jwks_urls: frozenset[str] = field(default_factory=frozenset)
+    boot_oidc_tenants: tuple[OidcTenantConfig, ...] = ()
+    boot_edge_mode: EdgeMode | None = None
 
     def schedule_background_task(
         self,
@@ -147,6 +154,11 @@ def extract_request_credentials(request: Request) -> RequestCredentials:
 
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+_SPN_HEADER_END_USER_ID = "x-lai-end-user-id"
+_MODELS_PATH = "/v1/models"
+_OPENAI_COMPLETIONS_PATH = "/v1/chat/completions"
+_CONTROL_PLANE_ROOTS = frozenset({"/v1/system", "/v1/client-apps"})
+_CONTROL_PLANE_PREFIXES = ("/v1/system/", "/v1/client-apps/")
 _IpAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 _IpNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -227,11 +239,92 @@ def resolve_client_ip(
     return host or "unknown"
 
 
+def _normalized_request_path(request: Request) -> str:
+    """Return normalized request URL path with trailing slashes removed (preserving '/')."""
+    return request.url.path.rstrip("/") or "/"
+
+
+def _is_spn_end_user_exempt(request: Request, principal: AuthPrincipal) -> bool:
+    """Return True only for GET /v1/models or admin-scoped control-plane routes."""
+    path = _normalized_request_path(request)
+    if request.method.upper() == "GET" and path == _MODELS_PATH:
+        return True
+    return principal.has_scope(ApiScope.ADMIN) and (
+        path in _CONTROL_PLANE_ROOTS or path.startswith(_CONTROL_PLANE_PREFIXES)
+    )
+
+
+async def _extract_openai_body_user(request: Request) -> str | None:
+    """Extract non-empty OpenAI JSON body `user` string from cached request body, or None."""
+    raw_body = await request.body()
+    if not raw_body:
+        return None
+    try:
+        parsed: object = json.loads(raw_body)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw_user = cast("dict[str, object]", parsed).get("user")
+    if not isinstance(raw_user, str) or not raw_user.strip():
+        return None
+    return raw_user
+
+
+async def _resolve_spn_sub_principal(
+    request: Request,
+    principal: AuthPrincipal,
+) -> AuthPrincipal:
+    """Derive a strictly isolated SPN sub-user principal on all non-exempt routes."""
+    if _is_spn_end_user_exempt(request, principal):
+        return principal
+
+    header_user = _get_header_ci(request.headers, _SPN_HEADER_END_USER_ID)
+    body_user: str | None = None
+    if (
+        request.method.upper() == "POST"
+        and _normalized_request_path(request) == _OPENAI_COMPLETIONS_PATH
+    ):
+        body_user = await _extract_openai_body_user(request)
+
+    if header_user is not None and body_user is not None and header_user != body_user:
+        msg = (
+            "Conflicting end-user IDs between X-LAI-End-User-Id header and "
+            "OpenAI request body 'user' field."
+        )
+        raise ValidationFailedError(
+            msg,
+            code="end_user_id_mismatch",
+            details={"header": "X-LAI-End-User-Id", "field": "user"},
+        )
+
+    raw_end_user = header_user if header_user is not None else body_user
+    if raw_end_user is None:
+        msg = (
+            "Service principal requests require X-LAI-End-User-Id header "
+            "(or OpenAI 'user' field on POST /v1/chat/completions)."
+        )
+        raise ValidationFailedError(
+            msg,
+            code="missing_end_user_id",
+            details={"header": "X-LAI-End-User-Id"},
+        )
+
+    end_user_id = validate_end_user_id(raw_end_user)
+    spn_subject = principal.subject or principal.principal_id
+    return principal.model_copy(
+        update={
+            "principal_id": f"oidc:{principal.tenant_id}:{spn_subject}:user:{end_user_id}",
+            "end_user_id": end_user_id,
+        }
+    )
+
+
 async def get_current_principal(
     request: Request,
     services: Annotated[AppServices, Depends(get_services)],
 ) -> AuthPrincipal:
-    """Enforce pre-auth IP limits, authenticate caller, and enforce per-principal limits."""
+    """Enforce pre-auth IP limits, authenticate, isolate SPN sub-users, and enforce 2-tier RPM."""
     credentials = extract_request_credentials(request)
     trust_cf_header = (
         services.settings.trust_cloudflare_headers or services.settings.cf_access_enabled
@@ -244,8 +337,17 @@ async def get_current_principal(
     )
     await services.ip_rate_limiter.acquire(f"ip:{client_ip}")
     principal = await services.authenticator.authenticate(credentials)
-    await services.rate_limiter.acquire(principal.principal_id)
+    if principal.is_spn:
+        principal = await _resolve_spn_sub_principal(request, principal)
+    quotas = services.settings.quotas_for_tenant(principal.tenant_id)
+    await services.rate_limiter.acquire_two_tier(
+        principal.principal_id,
+        principal.tenant_id,
+        user_rpm=quotas.rate_limit_rpm_per_user,
+        tenant_rpm=quotas.rate_limit_rpm_per_tenant,
+    )
     request.state.principal = principal
+    set_request_principal_context(principal.tenant_id, principal.principal_id)
     return principal
 
 

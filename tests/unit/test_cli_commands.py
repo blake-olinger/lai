@@ -17,10 +17,11 @@ from lai import __version__
 from lai.cli._common import open_api_key_repo, resolve_llama_executable, resolve_log_dir
 from lai.cli.app import app as cli_app
 from lai.cli.tunnel_cmd import render_cloudflared_config
-from lai.config.settings import LaiSettings
+from lai.config.settings import LaiSettings, load_settings
 from lai.domain.auth import ApiScope
 from lai.domain.base import utc_now
 from lai.domain.observability import LoggingConfig
+from lai.domain.tenancy import EdgeMode
 from lai.security import generate_api_key
 
 
@@ -42,6 +43,9 @@ def test_cli_init_idempotent_and_force_overwrite(tmp_path: Path) -> None:
     res1 = runner.invoke(cli_app, args)
     assert res1.exit_code == 0, res1.output
     assert "Config (wrote):" in res1.output
+    generated_yaml = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert generated_yaml["edge_mode"] == EdgeMode.LOOPBACK_ONLY.value
+    assert load_settings(cfg).edge_mode is EdgeMode.LOOPBACK_ONLY
 
     cfg.write_text("host: 127.0.0.2\n", encoding="utf-8")
     res2 = runner.invoke(cli_app, args)
@@ -53,6 +57,13 @@ def test_cli_init_idempotent_and_force_overwrite(tmp_path: Path) -> None:
     assert res3.exit_code == 0
     assert "Config (wrote):" in res3.output
     assert "127.0.0.1" in cfg.read_text(encoding="utf-8")
+
+    res_non_loopback = runner.invoke(cli_app, [*args, "--host", "10.0.0.5", "--force"])
+    assert res_non_loopback.exit_code == 0, res_non_loopback.output
+    non_loopback_yaml = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert "edge_mode" not in non_loopback_yaml
+    loaded_non_loopback = load_settings(cfg)
+    assert (loaded_non_loopback.host, loaded_non_loopback.edge_mode) == ("10.0.0.5", None)
 
 
 async def _seed_expired_key(db_path: Path) -> None:

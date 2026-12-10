@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 DEFAULT_MODEL_PROFILE_NAME = "gemma4-26b-a4b"
+GEMMA4_26B_A4B_24GB_PROFILE_NAME = "gemma4-26b-a4b-24gb"
 
 GEMMA4_26B_A4B_PROFILE = ModelProfile(
     name=DEFAULT_MODEL_PROFILE_NAME,
@@ -26,6 +27,7 @@ GEMMA4_26B_A4B_PROFILE = ModelProfile(
     parallel_slots=1,
     n_gpu_layers=999,
     cpu_moe_layers=8,
+    min_vram_mb=0,
     batch_size=2048,
     ubatch_size=512,
     jinja=True,
@@ -35,8 +37,17 @@ GEMMA4_26B_A4B_PROFILE = ModelProfile(
     max_tokens=4096,
 )
 
+GEMMA4_26B_A4B_24GB_PROFILE = GEMMA4_26B_A4B_PROFILE.model_copy(
+    update={
+        "name": GEMMA4_26B_A4B_24GB_PROFILE_NAME,
+        "cpu_moe_layers": 0,
+        "min_vram_mb": 20480,
+    }
+)
+
 BUILTIN_PROFILES: dict[str, ModelProfile] = {
     DEFAULT_MODEL_PROFILE_NAME: GEMMA4_26B_A4B_PROFILE,
+    GEMMA4_26B_A4B_24GB_PROFILE_NAME: GEMMA4_26B_A4B_24GB_PROFILE,
 }
 
 

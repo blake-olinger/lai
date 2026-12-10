@@ -23,6 +23,8 @@ from lai.domain.observability import AlertCategory
 from lai.observability.logging import bind_log_context, get_request_id
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from fastapi import FastAPI, Request
     from starlette.responses import Response
 
@@ -180,9 +182,12 @@ def serialize_post_header_error_json(
     exc: Exception,
     *,
     request_id: str | None,
+    on_error_status: Callable[[int], None] | None = None,
 ) -> bytes:
     """Serialize an error occurring after keepalive whitespace headers were already committed."""
     if isinstance(exc, LaiError):
+        if on_error_status is not None:
+            on_error_status(exc.status_code)
         details, _ = _extract_lai_details_and_headers(exc)
         details.setdefault("status_code", str(exc.status_code))
         payload = ErrorResponse(
@@ -195,6 +200,8 @@ def serialize_post_header_error_json(
         )
         return payload.model_dump_json().encode("utf-8")
 
+    if on_error_status is not None:
+        on_error_status(status.HTTP_500_INTERNAL_SERVER_ERROR)
     alert_payload = json.dumps(
         {
             "event": "unhandled_post_header_json_exception",

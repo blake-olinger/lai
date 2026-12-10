@@ -15,7 +15,7 @@ import pytest
 import respx
 
 import lai.guardrails.supervisor as supervisor_mod
-from lai.domain import AlertCategory, GuardrailConfig, LoggingConfig
+from lai.domain import AlertCategory, AlertSeverity, GuardrailConfig, LoggingConfig
 from lai.domain.errors import InferenceBackendError
 from lai.guardrails import ShieldGemmaSupervisor
 from lai.guardrails._process import kill_process_tree, terminate_process_tree
@@ -48,6 +48,11 @@ def _make_supervisor(  # noqa: PLR0913
     poll_interval: float = 0.05,
     expected_sha256: str | None = None,
     verify_sha256: bool = False,
+    http_client: httpx.AsyncClient | None = None,
+    auto_restart: bool = True,
+    max_restarts: int = 5,
+    restart_backoff_base_seconds: float = 1.0,
+    restart_backoff_max_seconds: float = 30.0,
 ) -> ShieldGemmaSupervisor:
     """Create a ShieldGemmaSupervisor running an inline Python child script."""
     model_path = tmp_path / "model.gguf"
@@ -65,8 +70,13 @@ def _make_supervisor(  # noqa: PLR0913
         startup_timeout_seconds=startup_timeout,
         poll_interval_seconds=poll_interval,
         stop_timeout_seconds=1.0,
+        http_client=http_client,
         expected_sha256=expected_sha256,
         verify_sha256=verify_sha256,
+        auto_restart=auto_restart,
+        max_restarts=max_restarts,
+        restart_backoff_base_seconds=restart_backoff_base_seconds,
+        restart_backoff_max_seconds=restart_backoff_max_seconds,
     )
 
 
@@ -312,3 +322,213 @@ def test_process_tree_suppression_and_posix_group_branches(
     kill_asyncio_process_tree(cast("asyncio.subprocess.Process", raw))
     assert raw.calls == 1
     terminate_popen_process_group(cast("subprocess.Popen[bytes]", _FakeProc(FAKE_PID, OSError)))
+
+
+async def test_supervisor_sets_cuda_visible_devices_empty_and_reuses_health_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Supervisor sets CUDA_VISIBLE_DEVICES='' and reuses/closes persistent _health_client."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    created_clients: list[httpx.AsyncClient] = []
+    real_async_client = httpx.AsyncClient
+
+    def _track_client(*, limits: httpx.Limits | None = None) -> httpx.AsyncClient:
+        inst = real_async_client(limits=limits) if limits is not None else real_async_client()
+        created_clients.append(inst)
+        return inst
+
+    monkeypatch.setattr("lai.guardrails.supervisor.httpx.AsyncClient", _track_client)
+    script = (
+        "import os, time; "
+        "print(f\"CUDA={os.environ.get('CUDA_VISIBLE_DEVICES', '<UNSET>')!r}\", flush=True); "
+        "time.sleep(30)"
+    )
+    sup = _make_supervisor(tmp_path, monkeypatch, script, poll_interval=0.02)
+    cfg = GuardrailConfig(host="127.0.0.1", port=18094)
+    try:
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get("http://127.0.0.1:18094/health").mock(
+                side_effect=[
+                    httpx.ReadTimeout("warming"),
+                    httpx.ConnectError("starting"),
+                    httpx.Response(HTTP_OK, json={"status": "ok", "slots_idle": 1}),
+                    httpx.Response(HTTP_OK, json={"status": "ok", "slots_idle": 1}),
+                ],
+            )
+            assert (await sup.ensure_running(cfg)).healthy is True
+            assert len(created_clients) == 1
+            assert not created_clients[0].is_closed
+            assert (await sup.health()).healthy is True
+            assert len(created_clients) == 1
+            await asyncio.sleep(0.05)
+    finally:
+        await sup.stop()
+
+    assert created_clients[0].is_closed
+    assert "CUDA=''" in (tmp_path / "shieldgemma-server.log").read_text("utf-8")
+
+    # External http_client is reused and never closed by stop()
+    async with real_async_client() as shared_client:
+        (tmp_path / "ext").mkdir(exist_ok=True)
+        sup_ext = _make_supervisor(
+            tmp_path / "ext",
+            monkeypatch,
+            "import time; time.sleep(30)",
+            http_client=shared_client,
+        )
+        try:
+            with respx.mock(assert_all_called=True) as mock:
+                mock.get("http://127.0.0.1:18095/health").mock(
+                    return_value=httpx.Response(HTTP_OK, json={"status": "ok"})
+                )
+                assert (
+                    await sup_ext.ensure_running(GuardrailConfig(host="127.0.0.1", port=18095))
+                ).healthy is True
+        finally:
+            await sup_ext.stop()
+        assert not shared_client.is_closed
+        assert len(created_clients) == 1
+
+
+async def test_supervisor_auto_restarts_after_post_ready_crash_without_deadlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Post-ready crash triggers backoff auto-restart in separate task and recovers cleanly."""
+    launches_file = tmp_path / "launches.txt"
+    script = (
+        "import os, pathlib, sys, time; "
+        f"p = pathlib.Path({str(launches_file)!r}); "
+        "prev = p.read_text('utf-8').splitlines() if p.exists() else []; "
+        "prev.append(str(os.getpid())); "
+        "p.write_text('\\n'.join(prev) + '\\n', encoding='utf-8'); "
+        "time.sleep(0.06) if len(prev) == 1 else time.sleep(30); "
+        "sys.exit(9)"
+    )
+    sup = _make_supervisor(
+        tmp_path,
+        monkeypatch,
+        script,
+        poll_interval=0.02,
+        max_restarts=3,
+        restart_backoff_base_seconds=0.02,
+        restart_backoff_max_seconds=0.1,
+    )
+    manager = AlertManager(cooldown_seconds=0.0, log_dir=tmp_path)
+    configure_observability(LoggingConfig(log_dir=tmp_path, enable_file_logs=True), manager)
+    cfg = GuardrailConfig(host="127.0.0.1", port=18096)
+    try:
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get("http://127.0.0.1:18096/health").mock(
+                return_value=httpx.Response(HTTP_OK, json={"status": "ok", "slots_idle": 1})
+            )
+            assert (await sup.ensure_running(cfg)).healthy is True
+            for _ in range(50):
+                launched = (
+                    launches_file.read_text("utf-8").splitlines() if launches_file.exists() else []
+                )
+                if len(launched) >= 2 and (await sup.health()).healthy:
+                    break
+                await asyncio.sleep(0.03)
+            pids = launches_file.read_text("utf-8").splitlines()
+            assert len(pids) == 2
+            assert pids[0] != pids[1]
+            assert (await sup.health()).healthy is True
+        await manager.flush()
+    finally:
+        await asyncio.wait_for(sup.stop(), timeout=2.0)
+        manager.close()
+
+    assert (await sup.health()).status == "stopped"
+    crash_alerts = [
+        e for e in manager.recent_alerts() if e.category is AlertCategory.SUBPROCESS_CRASH
+    ]
+    assert len(crash_alerts) == 1
+
+
+async def test_supervisor_budget_exhaustion_emits_critical_and_stop_cancels_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exhausted restart budget emits CRITICAL SUBPROCESS_CRASH; stop() cancels backoff cleanly."""
+    launches_file = tmp_path / "crash_loop.txt"
+    script = (
+        "import os, pathlib, sys, time; "
+        f"p = pathlib.Path({str(launches_file)!r}); "
+        "prev = p.read_text('utf-8').splitlines() if p.exists() else []; "
+        "prev.append(str(os.getpid())); "
+        "p.write_text('\\n'.join(prev) + '\\n', encoding='utf-8'); "
+        "time.sleep(0.04); sys.exit(5)"
+    )
+    sup = _make_supervisor(
+        tmp_path,
+        monkeypatch,
+        script,
+        poll_interval=0.01,
+        max_restarts=2,
+        restart_backoff_base_seconds=0.01,
+        restart_backoff_max_seconds=0.02,
+    )
+    # Non-zero cooldown proves CRITICAL budget-exhausted alert is not swallowed by ERROR cooldown
+    manager = AlertManager(cooldown_seconds=60.0, log_dir=tmp_path)
+    configure_observability(LoggingConfig(log_dir=tmp_path, enable_file_logs=True), manager)
+    cfg = GuardrailConfig(host="127.0.0.1", port=18097)
+    try:
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get("http://127.0.0.1:18097/health").mock(
+                return_value=httpx.Response(HTTP_OK, json={"status": "ok"})
+            )
+            assert (await sup.ensure_running(cfg)).healthy is True
+            for _ in range(60):
+                criticals = [
+                    e
+                    for e in manager.recent_alerts()
+                    if e.category is AlertCategory.SUBPROCESS_CRASH
+                    and e.severity is AlertSeverity.CRITICAL
+                ]
+                if criticals:
+                    break
+                await asyncio.sleep(0.03)
+        await manager.flush()
+        assert (await sup.health()).status == "crashed"
+    finally:
+        await asyncio.wait_for(sup.stop(), timeout=2.0)
+        manager.close()
+
+    critical_alerts = [
+        e
+        for e in manager.recent_alerts()
+        if e.category is AlertCategory.SUBPROCESS_CRASH and e.severity is AlertSeverity.CRITICAL
+    ]
+    assert len(critical_alerts) == 1
+    assert critical_alerts[0].component == "guardrails"
+    assert len(launches_file.read_text("utf-8").splitlines()) == 3
+
+    # stop() while sleeping in a long backoff cancels restart task immediately without hanging
+    long_dir = tmp_path / "long"
+    long_dir.mkdir(exist_ok=True)
+    long_launches = long_dir / "launches.txt"
+    long_script = (
+        "import pathlib, sys, time; "
+        f"p = pathlib.Path({str(long_launches)!r}); "
+        "p.write_text((p.read_text('utf-8') if p.exists() else '') + '1\\n', encoding='utf-8'); "
+        "time.sleep(0.04); sys.exit(4)"
+    )
+    sup_long = _make_supervisor(
+        long_dir,
+        monkeypatch,
+        long_script,
+        poll_interval=0.01,
+        max_restarts=3,
+        restart_backoff_base_seconds=10.0,
+    )
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get("http://127.0.0.1:18098/health").mock(
+            return_value=httpx.Response(HTTP_OK, json={"status": "ok"})
+        )
+        assert (
+            await sup_long.ensure_running(GuardrailConfig(host="127.0.0.1", port=18098))
+        ).healthy is True
+    await asyncio.sleep(0.10)
+    assert (await sup_long.health()).status == "crashed"
+    await asyncio.wait_for(sup_long.stop(), timeout=1.5)
+    assert (await sup_long.health()).status == "stopped"
+    assert len(long_launches.read_text("utf-8").splitlines()) == 1

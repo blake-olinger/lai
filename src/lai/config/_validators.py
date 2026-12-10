@@ -5,30 +5,22 @@ from __future__ import annotations
 import ipaddress
 import re
 from typing import TYPE_CHECKING
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
+from lai.config._oidc_validators import (
+    PUBLIC_CONSUMER_EMAIL_DOMAINS,
+    validate_edge_mode,
+    validate_oidc_config,
+    validate_two_tier_quotas,
+)
 from lai.domain.observability import SmtpTlsMode
 
 if TYPE_CHECKING:
     from lai.config.settings import LaiSettings
 
 _CORS_HEADER_RE = re.compile(r"^[A-Za-z0-9-]+$")
-_FORBIDDEN_ENTRA_SEGMENTS: frozenset[str] = frozenset({"common", "organizations", "consumers"})
 
-PUBLIC_CONSUMER_EMAIL_DOMAINS: frozenset[str] = frozenset(
-    {
-        "gmail.com",
-        "googlemail.com",
-        "yahoo.com",
-        "outlook.com",
-        "hotmail.com",
-        "live.com",
-        "icloud.com",
-        "aol.com",
-        "proton.me",
-        "protonmail.com",
-    }
-)
+__all__ = ["PUBLIC_CONSUMER_EMAIL_DOMAINS", "validate_lai_settings"]
 
 
 def _has_text(value: str | None) -> bool:
@@ -46,67 +38,6 @@ def _is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(cleaned).is_loopback
     except ValueError:
         return False
-
-
-def _validate_oidc_https_url(url: str, field_name: str) -> None:
-    """Require strict https:// URLs and forbid multi-tenant Entra meta-segments."""
-    cleaned = url.strip()
-    if not cleaned or cleaned != url or any(ch.isspace() for ch in cleaned):
-        msg = f"Invalid {field_name} {url!r}: must be a non-empty https:// URL."
-        raise ValueError(msg)
-    parsed = urlsplit(cleaned)
-    if parsed.scheme != "https" or not parsed.hostname:
-        msg = f"Invalid {field_name} {url!r}: scheme must be 'https' with a valid hostname."
-        raise ValueError(msg)
-    decoded_path = unquote(unquote(parsed.path))
-    segments = {seg.strip().lower() for seg in decoded_path.split("/") if seg.strip()}
-    forbidden = segments & _FORBIDDEN_ENTRA_SEGMENTS
-    if forbidden:
-        bad = min(forbidden)
-        msg = (
-            f"Invalid {field_name} {url!r}: multi-tenant segment '/{bad}' is forbidden; "
-            "pin a single tenant ID."
-        )
-        raise ValueError(msg)
-
-
-def _validate_oidc_settings(settings: LaiSettings) -> None:
-    """Reject insecure or incomplete OIDC configuration when OIDC auth is enabled."""
-    normalized_providers = {provider.strip().lower() for provider in settings.auth_providers}
-    if not (settings.oidc_enabled or "oidc" in normalized_providers):
-        return
-
-    _validate_oidc_https_url(settings.oidc_issuer_url, "oidc_issuer_url")
-    _validate_oidc_https_url(settings.oidc_jwks_url, "oidc_jwks_url")
-
-    if not settings.resolved_oidc_audiences():
-        msg = (
-            "OIDC authentication requires at least one configured audience "
-            "(oidc_audiences or oidc_audience)."
-        )
-        raise ValueError(msg)
-
-    has_allowed_emails = any(email.strip() for email in settings.oidc_allowed_emails)
-    cleaned_domains = [
-        raw.strip().lower().lstrip("@")
-        for raw in settings.oidc_allowed_domains
-        if raw.strip().lstrip("@")
-    ]
-    if not (has_allowed_emails or cleaned_domains):
-        msg = "OIDC authentication requires non-empty oidc_allowed_emails or oidc_allowed_domains."
-        raise ValueError(msg)
-
-    for domain in cleaned_domains:
-        if domain in PUBLIC_CONSUMER_EMAIL_DOMAINS:
-            msg = (
-                f"Consumer email domain {domain!r} is not permitted in oidc_allowed_domains; "
-                "use oidc_allowed_emails for explicit allowlisting."
-            )
-            raise ValueError(msg)
-
-    if not any(claim.strip() for claim in settings.oidc_identity_claims):
-        msg = "OIDC authentication requires at least one non-empty claim in oidc_identity_claims."
-        raise ValueError(msg)
 
 
 def _validate_cloudflare_settings(settings: LaiSettings) -> None:
@@ -240,7 +171,7 @@ def _validate_alerting_settings(settings: LaiSettings) -> None:
 
     explicit = [item.strip() for item in smtp.to_addresses if item.strip()]
     fallback = (
-        [item.strip() for item in settings.oidc_admin_emails if item.strip()]
+        [item.strip() for item in settings.resolved_admin_emails() if item.strip()]
         if smtp.use_admin_emails_fallback
         else []
     )
@@ -301,10 +232,12 @@ def _validate_model_integrity(settings: LaiSettings) -> None:
 
 
 def validate_lai_settings(settings: LaiSettings) -> None:
-    """Run all fail-closed security, proxy, integrity, CORS, and alerting checks."""
-    _validate_oidc_settings(settings)
+    """Run all fail-closed security, proxy, edge_mode, quota, integrity, CORS, and alert checks."""
+    validate_oidc_config(settings)
     _validate_cloudflare_settings(settings)
     _validate_trusted_proxy_cidrs(settings)
+    validate_edge_mode(settings)
+    validate_two_tier_quotas(settings)
     _validate_model_integrity(settings)
     for origin in settings.cors_allowed_origins:
         _validate_single_cors_origin(origin)

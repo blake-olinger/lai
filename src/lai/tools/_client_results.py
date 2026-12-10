@@ -160,13 +160,14 @@ def _sanitize_client_result(
     )
 
 
-async def _scan_client_result_guardrails(
+async def _scan_client_result_guardrails(  # noqa: PLR0913
     guardrail_pipeline: GuardrailPipelinePort | None,
     audit_repo: ToolAuditRepositoryPort,
     record: ToolApprovalRecord,
     sanitized_result: ToolResult,
     *,
     principal_id: str,
+    tenant_id: str | None = None,
 ) -> None:
     """Scan scrubbed client stdout + error text against guardrails to block prompt injection."""
     if guardrail_pipeline is None:
@@ -186,6 +187,7 @@ async def _scan_client_result_guardrails(
             session_id=record.session_id,
             project_id=record.project_id,
             principal_id=principal_id,
+            tenant_id=tenant_id,
         )
         if decision.verdict is GuardrailVerdict.BLOCK:
             blocked_exc = GuardrailBlockedError(
@@ -235,6 +237,7 @@ async def submit_client_tool_result(  # noqa: PLR0913
     result: ToolResult,
     principal_id: str,
     is_admin: bool = False,
+    tenant_id: str | None = None,
     max_output_chars: int,
     max_payload_bytes: int,
 ) -> ToolResult:
@@ -259,6 +262,7 @@ async def submit_client_tool_result(  # noqa: PLR0913
         record,
         sanitized,
         principal_id=principal_id,
+        tenant_id=tenant_id,
     )
     executed_record = record.model_copy(
         update={

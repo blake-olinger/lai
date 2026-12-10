@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 
 from lai.api.deps import AppServices, get_services, require_scope_dep
 from lai.api.schemas.client_apps import (
@@ -46,6 +46,7 @@ async def create_client_app(
         allowed_tiers=body.allowed_tiers,
         registered_tools=body.registered_tools,
         allowed_project_ids=body.allowed_project_ids,
+        tenant_id=body.tenant_id,
         expires_at=body.expires_at,
     )
     saved = await repo.create(record)
@@ -56,10 +57,13 @@ async def create_client_app(
 async def list_client_apps(
     _principal: Annotated[AuthPrincipal, Depends(require_scope_dep(ApiScope.ADMIN))],
     services: Annotated[AppServices, Depends(get_services)],
+    tenant_id: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
 ) -> ClientAppListResponse:
-    """List all registered client applications and their bound OAuth client IDs."""
+    """List registered client applications, optionally filtered by tenant_id."""
     repo = _get_client_app_repo(services)
-    records = await repo.list_all()
+    records = (
+        await repo.list_for_tenant(tenant_id) if tenant_id is not None else await repo.list_all()
+    )
     now = utc_now()
     items = [ClientAppResponse.from_record(record, now=now) for record in records]
     return ClientAppListResponse(items=items, count=len(items))

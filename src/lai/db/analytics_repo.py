@@ -10,6 +10,7 @@ from lai.db._analytics_queries import (
     query_guardrails,
     query_hourly,
     query_principals,
+    query_tenants,
 )
 from lai.domain.analytics import (
     AnalyticsReport,
@@ -46,22 +47,22 @@ _UPSERT_ENDPOINT_SQL = """
 
 _UPSERT_PRINCIPAL_REQ_SQL = """
     INSERT INTO usage_principal_hourly (
-        bucket_hour, principal_id, oauth_client_id,
+        bucket_hour, tenant_id, principal_id, oauth_client_id,
         request_count, error_count, prompt_tokens, completion_tokens, total_tokens
     )
-    VALUES (?, ?, ?, 1, ?, 0, 0, 0)
-    ON CONFLICT(bucket_hour, principal_id, oauth_client_id) DO UPDATE SET
+    VALUES (?, ?, ?, ?, 1, ?, 0, 0, 0)
+    ON CONFLICT(bucket_hour, tenant_id, principal_id, oauth_client_id) DO UPDATE SET
         request_count = usage_principal_hourly.request_count + 1,
         error_count = usage_principal_hourly.error_count + excluded.error_count;
 """
 
 _UPSERT_PRINCIPAL_TOKENS_SQL = """
     INSERT INTO usage_principal_hourly (
-        bucket_hour, principal_id, oauth_client_id,
+        bucket_hour, tenant_id, principal_id, oauth_client_id,
         request_count, error_count, prompt_tokens, completion_tokens, total_tokens
     )
-    VALUES (?, ?, ?, 0, 0, ?, ?, ?)
-    ON CONFLICT(bucket_hour, principal_id, oauth_client_id) DO UPDATE SET
+    VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)
+    ON CONFLICT(bucket_hour, tenant_id, principal_id, oauth_client_id) DO UPDATE SET
         prompt_tokens = usage_principal_hourly.prompt_tokens + excluded.prompt_tokens,
         completion_tokens = usage_principal_hourly.completion_tokens + excluded.completion_tokens,
         total_tokens = usage_principal_hourly.total_tokens + excluded.total_tokens;
@@ -134,6 +135,7 @@ class SqliteUsageAnalyticsRepository(UsageAnalyticsPort):
                     _UPSERT_PRINCIPAL_REQ_SQL,
                     (
                         bucket_hour,
+                        event.tenant_id or "default",
                         event.principal_id,
                         event.oauth_client_id or "",
                         is_error,
@@ -152,6 +154,7 @@ class SqliteUsageAnalyticsRepository(UsageAnalyticsPort):
             _UPSERT_PRINCIPAL_TOKENS_SQL,
             (
                 bucket_hour,
+                record.tenant_id or "default",
                 record.principal_id,
                 record.oauth_client_id or "",
                 record.prompt_tokens,
@@ -201,15 +204,17 @@ class SqliteUsageAnalyticsRepository(UsageAnalyticsPort):
         window_hours: int = 24,
         *,
         now: datetime | None = None,
+        tenant_id: str | None = None,
     ) -> AnalyticsReport:
-        """Aggregate endpoints, principals/client apps, hourly trends, and guardrails."""
+        """Aggregate endpoints, principals/tenants/client apps, hourly trends, and guardrails."""
         resolved_window = max(1, window_hours)
         resolved_now = now or utc_now()
         start_bucket = _to_bucket_hour(resolved_now - timedelta(hours=resolved_window - 1))
 
         endpoints = await query_endpoints(self._db, start_bucket)
-        principals = await query_principals(self._db, start_bucket)
-        hourly = await query_hourly(self._db, start_bucket)
+        principals = await query_principals(self._db, start_bucket, tenant_id=tenant_id)
+        tenants = await query_tenants(self._db, start_bucket, tenant_id=tenant_id)
+        hourly = await query_hourly(self._db, start_bucket, tenant_id=tenant_id)
         guardrails = await query_guardrails(self._db, start_bucket)
 
         total_requests = sum(item.request_count for item in endpoints)
@@ -218,6 +223,7 @@ class SqliteUsageAnalyticsRepository(UsageAnalyticsPort):
             round(error_count / total_requests, _ERROR_RATE_DIGITS) if total_requests > 0 else 0.0
         )
         unique_principals = len({item.principal_id for item in principals})
+        unique_tenants = len(tenants)
         unique_client_apps = len(
             {item.oauth_client_id for item in principals if item.oauth_client_id}
         )
@@ -229,12 +235,14 @@ class SqliteUsageAnalyticsRepository(UsageAnalyticsPort):
             error_count=error_count,
             error_rate=error_rate,
             unique_principals=unique_principals,
+            unique_tenants=unique_tenants,
             unique_client_apps=unique_client_apps,
             total_prompt_tokens=sum(item.prompt_tokens for item in principals),
             total_completion_tokens=sum(item.completion_tokens for item in principals),
             total_tokens=sum(item.total_tokens for item in principals),
             endpoints=endpoints,
             principals=principals,
+            tenants=tenants,
             hourly=hourly,
             guardrails=guardrails,
         )

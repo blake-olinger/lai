@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from lai.inference._preflight import (
+    MIN_REQUIRED_CUDA_VERSION,
+    GpuPreflightInfo,
+    query_gpu_preflight_info,
+    validate_gpu_preflight,
+)
 from lai.inference._runtime_helpers import detect_nvidia_cuda_version
 from lai.inference.downloader import ModelDownloader
 from lai.inference.flags import build_llama_server_args
@@ -26,7 +32,9 @@ __all__ = [
     "DEFAULT_CUDA_VERSION",
     "DEFAULT_LLAMA_CPP_TAG",
     "LLAMA_CPP_LINUX_X64_MANIFEST",
+    "MIN_REQUIRED_CUDA_VERSION",
     "OPEN_THOUGHT_TAG",
+    "GpuPreflightInfo",
     "GpuTelemetry",
     "LlamaCppProvider",
     "LlamaCppSupervisor",
@@ -35,7 +43,9 @@ __all__ = [
     "ThinkingStreamParser",
     "build_llama_server_args",
     "detect_nvidia_cuda_version",
+    "query_gpu_preflight_info",
     "query_gpu_telemetry",
     "select_compatible_cuda_version",
     "split_thinking_content",
+    "validate_gpu_preflight",
 ]

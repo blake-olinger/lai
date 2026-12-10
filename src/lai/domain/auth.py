@@ -103,6 +103,9 @@ class AuthPrincipal(StrictModel):
     issuer: str | None = None
     subject: str | None = None
     oauth_client_id: str | None = None
+    tenant_id: str = Field(default="default", min_length=1)
+    is_spn: bool = False
+    end_user_id: str | None = None
 
     def has_scope(self, scope: ApiScope) -> bool:
         """Return True if the principal holds the requested scope directly or via hierarchy."""

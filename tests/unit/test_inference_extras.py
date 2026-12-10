@@ -18,7 +18,7 @@ import respx
 from huggingface_hub.errors import RepositoryNotFoundError
 
 from lai.domain.chat import MessageRole
-from lai.domain.errors import InferenceBackendError
+from lai.domain.errors import InferenceBackendError, ValidationFailedError
 from lai.domain.guardrails import GuardrailConfig
 from lai.domain.inference import (
     InferenceMessage,
@@ -31,18 +31,28 @@ from lai.domain.observability import AlertCategory, LoggingConfig
 from lai.inference import (
     DEFAULT_CUDA_VERSION,
     DEFAULT_LLAMA_CPP_TAG,
+    MIN_REQUIRED_CUDA_VERSION,
+    GpuPreflightInfo,
+    GpuTelemetry,
     LlamaCppProvider,
     ModelDownloader,
     detect_nvidia_cuda_version,
+    query_gpu_preflight_info,
     query_gpu_telemetry,
     select_compatible_cuda_version,
+    validate_gpu_preflight,
 )
-from lai.inference._runtime_helpers import parse_nvidia_smi_cuda_version, parse_nvidia_smi_output
+from lai.inference._runtime_helpers import (
+    parse_nvidia_smi_cuda_version,
+    parse_nvidia_smi_output,
+    pump_stream,
+)
 from lai.observability.logging import configure_observability
+from lai.observability.rotation import DailyRotatingStreamWriter
 from lai.ports.inference import InferenceProviderPort
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
 HTTP_OK = 200
 HTTP_UNAVAILABLE = 503
@@ -342,3 +352,202 @@ def test_gpu_telemetry_and_cuda_version_detection(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(shutil, "which", _which_none)
     assert query_gpu_telemetry() is None
     assert detect_nvidia_cuda_version() is None
+
+
+def _const_gpu(gpu: GpuTelemetry | None) -> Callable[[], GpuTelemetry | None]:
+    def _probe() -> GpuTelemetry | None:
+        return gpu
+
+    return _probe
+
+
+def _gpu(name: str, total_mb: int) -> GpuTelemetry:
+    return GpuTelemetry(
+        gpu_name=name,
+        memory_used_mb=512,
+        memory_total_mb=total_mb,
+        utilization_percent=0,
+        temperature_c=40.0,
+    )
+
+
+def _preflight_profile(name: str, min_vram_mb: int) -> ModelProfile:
+    return ModelProfile(
+        name=name,
+        hf_repo="unsloth/gemma-4-26B-A4B-it-GGUF",
+        hf_filename="model.gguf",
+        min_vram_mb=min_vram_mb,
+    )
+
+
+def test_gpu_preflight_enforces_24gb_vram_and_cuda_boundaries() -> None:
+    """validate_gpu_preflight passes ECC L4/A10 24 GB GPUs and rejects fractional/old CUDA."""
+    assert MIN_REQUIRED_CUDA_VERSION == (12, 8)
+    profile_24gb = _preflight_profile("gemma4-26b-a4b-24gb", 20480)
+
+    # Passes GCP L4 (23034 MiB, exact CUDA 12.8), Azure A10 (23028 MiB, CUDA 13.5), exact boundary.
+    l4 = _gpu("NVIDIA L4", 23034)
+    res_l4 = validate_gpu_preflight(
+        profile_24gb,
+        gpu_telemetry_fn=lambda: l4,
+        cuda_detector_fn=lambda: (12, 8),
+    )
+    assert res_l4 == GpuPreflightInfo(telemetry=l4, cuda_version=(12, 8))
+
+    a10 = _gpu("NVIDIA A10", 23028)
+    res_a10 = validate_gpu_preflight(
+        profile_24gb,
+        gpu_telemetry_fn=lambda: a10,
+        cuda_detector_fn=lambda: (13, 5),
+    )
+    assert res_a10 == GpuPreflightInfo(telemetry=a10, cuda_version=(13, 5))
+
+    exact = _gpu("Exact 20GiB", 20480)
+    assert (
+        validate_gpu_preflight(
+            profile_24gb,
+            gpu_telemetry_fn=lambda: exact,
+            cuda_detector_fn=lambda: (12, 8),
+        ).telemetry
+        == exact
+    )
+
+    # Rejects missing GPU telemetry (even when min_vram_mb == 1).
+    for prof in (profile_24gb, _preflight_profile("tiny-vram", 1)):
+        with pytest.raises(ValidationFailedError, match="telemetry is unavailable") as exc_no_gpu:
+            validate_gpu_preflight(
+                prof,
+                gpu_telemetry_fn=lambda: None,
+                cuda_detector_fn=lambda: (12, 8),
+            )
+        assert exc_no_gpu.value.code == "gpu_preflight_failed"
+        assert exc_no_gpu.value.details == {
+            "profile": prof.name,
+            "min_vram_mb": str(prof.min_vram_mb),
+            "reason": "gpu_unavailable",
+        }
+
+    # Rejects fractional 4/8/12 GiB Azure A10 slices and 1 MiB below threshold.
+    for vram_mb in (4096, 8192, 12288, 20479):
+        small_gpu = _gpu("NVIDIA A10-8Q", vram_mb)
+        with pytest.raises(ValidationFailedError, match=str(vram_mb)) as exc_vram:
+            validate_gpu_preflight(
+                profile_24gb,
+                gpu_telemetry_fn=_const_gpu(small_gpu),
+                cuda_detector_fn=lambda: (12, 8),
+            )
+        assert exc_vram.value.code == "gpu_preflight_failed"
+        assert exc_vram.value.details == {
+            "profile": "gemma4-26b-a4b-24gb",
+            "gpu_name": "NVIDIA A10-8Q",
+            "detected_vram_mb": str(vram_mb),
+            "min_vram_mb": "20480",
+            "reason": "insufficient_vram",
+        }
+
+    # Rejects missing CUDA version when min_vram_mb > 0.
+    with pytest.raises(ValidationFailedError, match=r"12\.8") as exc_no_cuda:
+        validate_gpu_preflight(
+            profile_24gb,
+            gpu_telemetry_fn=lambda: l4,
+            cuda_detector_fn=lambda: None,
+        )
+    assert exc_no_cuda.value.code == "gpu_preflight_failed"
+    assert exc_no_cuda.value.details == {
+        "profile": "gemma4-26b-a4b-24gb",
+        "min_cuda_version": "12.8",
+        "reason": "cuda_unavailable",
+    }
+
+    # Rejects CUDA < (12, 8) when min_vram_mb > 0.
+    with pytest.raises(ValidationFailedError, match=r"CUDA 12\.7.*CUDA 12\.8") as exc_old_cuda:
+        validate_gpu_preflight(
+            profile_24gb,
+            gpu_telemetry_fn=lambda: l4,
+            cuda_detector_fn=lambda: (12, 7),
+        )
+    assert exc_old_cuda.value.code == "gpu_preflight_failed"
+    assert exc_old_cuda.value.details == {
+        "profile": "gemma4-26b-a4b-24gb",
+        "detected_cuda_version": "12.7",
+        "min_cuda_version": "12.8",
+        "reason": "cuda_version_unsupported",
+    }
+
+
+def test_gpu_preflight_min_vram_zero_and_default_probes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """When min_vram_mb == 0, absent nvidia-smi skips gracefully while old CUDA fails fast."""
+    profile_dev = _preflight_profile("gemma4-26b-a4b", 0)
+
+    # Absent nvidia-smi skips gracefully.
+    skipped = validate_gpu_preflight(
+        profile_dev,
+        gpu_telemetry_fn=lambda: None,
+        cuda_detector_fn=lambda: None,
+    )
+    assert skipped == GpuPreflightInfo(telemetry=None, cuda_version=None)
+
+    # GPU detected with CUDA >= 12.8 passes even with smaller VRAM.
+    dev_gpu = _gpu("RTX 4070", 12288)
+    passed = validate_gpu_preflight(
+        profile_dev,
+        gpu_telemetry_fn=lambda: dev_gpu,
+        cuda_detector_fn=lambda: (12, 8),
+    )
+    assert passed == GpuPreflightInfo(telemetry=dev_gpu, cuda_version=(12, 8))
+
+    # GPU detected with unknown CUDA skips gracefully when min_vram_mb == 0.
+    unknown_cuda = validate_gpu_preflight(
+        profile_dev,
+        gpu_telemetry_fn=lambda: dev_gpu,
+        cuda_detector_fn=lambda: None,
+    )
+    assert unknown_cuda == GpuPreflightInfo(telemetry=dev_gpu, cuda_version=None)
+
+    # GPU or driver detected with CUDA < 12.8 fails fast even when min_vram_mb == 0.
+    for telemetry_val in (dev_gpu, None):
+        with pytest.raises(ValidationFailedError, match=r"CUDA 12\.4.*CUDA 12\.8") as exc_cuda:
+            validate_gpu_preflight(
+                profile_dev,
+                gpu_telemetry_fn=_const_gpu(telemetry_val),
+                cuda_detector_fn=lambda: (12, 4),
+            )
+        assert exc_cuda.value.code == "gpu_preflight_failed"
+        assert exc_cuda.value.details["reason"] == "cuda_version_unsupported"
+
+    # Custom min_cuda_version override is honored.
+    with pytest.raises(ValidationFailedError, match=r"CUDA 12\.8.*CUDA 13\.5"):
+        validate_gpu_preflight(
+            profile_dev,
+            gpu_telemetry_fn=lambda: dev_gpu,
+            cuda_detector_fn=lambda: (12, 8),
+            min_cuda_version=(13, 5),
+        )
+
+    # Default probes delegate to query_gpu_telemetry and detect_nvidia_cuda_version.
+    banner = "| NVIDIA-SMI 570.124.06   Driver Version: 570.124.06   CUDA Version: 13.5 |\n"
+
+    def _ok_run(cmd: Sequence[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        out = banner if len(cmd) == 1 else "NVIDIA L4, 500, 23034, 2, 38\n"
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout=out, stderr="")
+
+    def _which_nv(name: str) -> str | None:
+        return "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None
+
+    monkeypatch.setattr(shutil, "which", _which_nv)
+    monkeypatch.setattr(subprocess, "run", _ok_run)
+    default_info = query_gpu_preflight_info()
+    assert default_info.cuda_version == (13, 5)
+    assert default_info.telemetry is not None
+    assert default_info.telemetry.memory_total_mb == 23034
+    assert validate_gpu_preflight(_preflight_profile("gemma4-26b-a4b-24gb", 20480)) == default_info
+
+    # Exercise pump_stream directly so runtime helper retains full coverage.
+    log_file = tmp_path / "pump.log"
+    with DailyRotatingStreamWriter(log_file, logger_name="lai.test.pump") as writer:
+        pump_stream(io.BytesIO(b"line-one\nline-two\n"), writer)
+    assert "line-one" in log_file.read_text("utf-8")
+    assert "line-two" in log_file.read_text("utf-8")

@@ -21,6 +21,7 @@ from fastapi import (
 
 from lai.api._tenancy import (
     enforce_and_wrap_storage_quota,
+    is_admin_principal,
     require_accessible_file,
     require_accessible_project,
 )
@@ -28,7 +29,7 @@ from lai.api.deps import AppServices, get_services, require_scope_dep
 from lai.api.schemas.common import DeleteResponse
 from lai.api.schemas.files import FileChunkListResponse, FileListResponse
 from lai.domain.auth import ApiScope, AuthPrincipal
-from lai.domain.errors import ValidationFailedError
+from lai.domain.errors import PayloadTooLargeError, ValidationFailedError
 from lai.domain.files import FileRecord, FileStatus
 from lai.domain.ids import new_file_id
 from lai.ingestion.detector import detect_file_kind
@@ -71,6 +72,13 @@ async def _ingest_or_schedule(
     """Verify project access + storage quota and ingest synchronously (201) or async (202)."""
     await require_accessible_project(services, payload.project_id, principal)
     quota_stream = await enforce_and_wrap_storage_quota(services, principal, payload.stream)
+    quotas = (
+        None
+        if is_admin_principal(principal)
+        else services.settings.quotas_for_tenant(principal.tenant_id)
+    )
+    max_owner_bytes = None if quotas is None else quotas.max_storage_bytes_per_user
+    max_tenant_bytes = None if quotas is None else quotas.max_storage_bytes_per_tenant
 
     if payload.wait:
         response.status_code = status.HTTP_201_CREATED
@@ -79,6 +87,10 @@ async def _ingest_or_schedule(
             payload.filename,
             payload.content_type,
             quota_stream,
+            owner_principal_id=principal.principal_id,
+            tenant_id=principal.tenant_id,
+            max_bytes_for_owner=max_owner_bytes,
+            max_bytes_for_tenant=max_tenant_bytes,
         )
 
     file_id = new_file_id()
@@ -99,7 +111,17 @@ async def _ingest_or_schedule(
         kind=detect_file_kind(payload.filename, payload.content_type, ""),
         status=FileStatus.PENDING,
     )
-    persisted = await services.file_repo.upsert_file(pending)
+    try:
+        persisted = await services.file_repo.create_file_with_quota(
+            pending,
+            owner_principal_id=principal.principal_id,
+            tenant_id=principal.tenant_id,
+            max_bytes_for_owner=max_owner_bytes,
+            max_bytes_for_tenant=max_tenant_bytes,
+        )
+    except PayloadTooLargeError:
+        await services.blob_store.delete_blob(blob_path)
+        raise
     services.schedule_background_task(
         services.ingestion_pipeline.reindex_file(persisted.id),
         name=f"ingest-{persisted.id}",

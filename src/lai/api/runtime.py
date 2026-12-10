@@ -93,7 +93,8 @@ async def _build_authenticator(
     if "api_key" in settings.auth_providers:
         providers.append(ApiKeyAuthProvider(api_key_repo))
 
-    if settings.oidc_enabled or "oidc" in settings.auth_providers:
+    oidc_tenants = settings.resolved_oidc_tenants()
+    if oidc_tenants:
         oidc_cfg = OidcProviderConfig(
             enabled=True,
             issuer_url=settings.oidc_issuer_url,
@@ -111,6 +112,8 @@ async def _build_authenticator(
             require_email_verified=settings.oidc_require_email_verified,
             identity_claims=settings.oidc_identity_claims,
             leeway_seconds=settings.oidc_leeway_seconds,
+            tenants=oidc_tenants,
+            legacy_principal_id=settings.uses_legacy_scalar_oidc(),
         )
         providers.append(OidcJwtAuthProvider(oidc_cfg))
 
@@ -118,6 +121,7 @@ async def _build_authenticator(
     if settings.cf_access_enabled:
         cf_cfg = CloudflareEdgeConfig(
             enabled=True,
+            exempt_loopback=settings.cf_access_exempt_loopback,
             client_id=settings.cf_access_client_id,
             client_secret=settings.cf_access_client_secret,
             team_domain=settings.cf_access_team_domain,
@@ -173,7 +177,7 @@ async def build_app_services(
     logging_cfg = _resolve_logging_config(settings)
     alert_manager = configure_observability(
         logging_cfg,
-        fallback_admin_emails=settings.oidc_admin_emails,
+        fallback_admin_emails=settings.resolved_admin_emails(),
     )
 
     db = SqliteDatabase(settings.data_dir / "lai.db")
@@ -182,6 +186,10 @@ async def build_app_services(
     boot_guardrails_config = settings.guardrails
     boot_smtp_host = settings.logging.alert_smtp.host
     boot_smtp_port = settings.logging.alert_smtp.port
+    boot_allowed_oidc_issuers = settings.resolved_allowed_oidc_issuers()
+    boot_allowed_oidc_jwks_urls = settings.resolved_allowed_oidc_jwks_urls()
+    boot_oidc_tenants = settings.resolved_oidc_tenants()
+    boot_edge_mode = settings.effective_edge_mode()
     runtime_config_repo = SqliteRuntimeConfigRepository(db)
     persisted_overrides = await runtime_config_repo.get_all_sections()
     if persisted_overrides:
@@ -191,12 +199,16 @@ async def build_app_services(
             boot_guardrails_config=boot_guardrails_config,
             boot_smtp_host=boot_smtp_host,
             boot_smtp_port=boot_smtp_port,
+            boot_allowed_oidc_issuers=boot_allowed_oidc_issuers,
+            boot_allowed_oidc_jwks_urls=boot_allowed_oidc_jwks_urls,
+            boot_oidc_tenants=boot_oidc_tenants,
+            boot_edge_mode=boot_edge_mode,
         )
         logging_cfg = _resolve_logging_config(settings)
         reconfigure_observability_alerting(
             alert_manager,
             logging_cfg,
-            fallback_admin_emails=settings.oidc_admin_emails,
+            fallback_admin_emails=settings.resolved_admin_emails(),
         )
         set_runtime_log_level(logging_cfg.level)
 
@@ -235,6 +247,7 @@ async def build_app_services(
     spooler = InferenceSpooler(
         max_queued_jobs=settings.max_queued_jobs,
         max_queued_jobs_per_principal=settings.max_queued_jobs_per_principal,
+        max_queued_jobs_per_tenant=settings.max_queued_jobs_per_tenant,
     )
     session_gate = SessionGate()
 
@@ -279,6 +292,7 @@ async def build_app_services(
         close_callbacks.append(cast("Callable[[], Awaitable[None]]", aclose_fn))
     close_callbacks.extend(
         [
+            guardrail_pipeline.aclose,
             audit_logger.close,
             db.close,
             alert_manager.flush,
@@ -315,6 +329,10 @@ async def build_app_services(
         boot_guardrails_config=boot_guardrails_config,
         boot_smtp_host=boot_smtp_host,
         boot_smtp_port=boot_smtp_port,
+        boot_allowed_oidc_issuers=boot_allowed_oidc_issuers,
+        boot_allowed_oidc_jwks_urls=boot_allowed_oidc_jwks_urls,
+        boot_oidc_tenants=boot_oidc_tenants,
+        boot_edge_mode=boot_edge_mode,
         close_callbacks=close_callbacks,
     )
 

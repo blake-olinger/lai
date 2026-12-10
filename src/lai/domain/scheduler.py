@@ -41,6 +41,9 @@ class LeaseRequest(StrictModel):
     session_id: str = Field(min_length=1)
     project_id: str = Field(min_length=1)
     principal_id: str = Field(default="anonymous", min_length=1)
+    tenant_id: str = Field(default="default", min_length=1)
     priority: JobPriority = JobPriority.INTERACTIVE
     bypass_principal_quota: bool = False
+    max_queued_jobs_per_principal: int | None = Field(default=None, ge=1)
+    max_queued_jobs_per_tenant: int | None = Field(default=None, ge=1)
     enqueued_at: datetime = Field(default_factory=utc_now)

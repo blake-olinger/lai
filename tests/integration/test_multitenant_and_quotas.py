@@ -67,6 +67,9 @@ class _RecordingSpooler(InferenceSpoolerPort):
         self._inner = InferenceSpooler()
         self.requests: list[LeaseRequest] = []
 
+    async def check_capacity(self, request: LeaseRequest) -> None:
+        await self._inner.check_capacity(request)
+
     @asynccontextmanager
     async def lease(self, request: LeaseRequest) -> AsyncGenerator[None]:
         self.requests.append(request)

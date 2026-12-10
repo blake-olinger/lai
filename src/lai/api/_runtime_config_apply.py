@@ -12,6 +12,7 @@ from lai.api.schemas.system_config import (
     GuardrailsPolicyConfigResponse,
     LimitsRuntimeConfigResponse,
     OidcRuntimeConfigResponse,
+    OidcTenantRuntimeResponse,
     UpdatesRuntimeConfigResponse,
 )
 from lai.db.analytics_repo import SqliteUsageAnalyticsRepository
@@ -50,7 +51,7 @@ def apply_live_alerting(services: AppServices) -> None:
         reconfigure_observability_alerting(
             services.alert_manager,
             services.settings.logging,
-            fallback_admin_emails=services.settings.oidc_admin_emails,
+            fallback_admin_emails=services.settings.resolved_admin_emails(),
         )
 
 
@@ -61,30 +62,36 @@ def apply_live_analytics(services: AppServices) -> None:
 
 
 def apply_live_oidc(services: AppServices) -> None:
-    """Hot-swap OIDC audiences, allowlists, scopes, and leeway preserving JWKS cache."""
+    """Hot-swap OIDC tenants and policy in place while preserving cached JWKS."""
     if isinstance(services.authenticator, CompositeAuthenticator):
+        s = services.settings
+        oidc_tenants = s.resolved_oidc_tenants()
+        updated_cfg = OidcProviderConfig(
+            enabled=bool(oidc_tenants),
+            issuer_url=s.oidc_issuer_url,
+            jwks_url=s.oidc_jwks_url,
+            audience=s.oidc_audience,
+            audiences=s.resolved_oidc_audiences(),
+            allowed_client_ids=s.oidc_allowed_client_ids,
+            allowed_emails=s.oidc_allowed_emails,
+            allowed_domains=s.oidc_allowed_domains,
+            default_scopes=tuple(ApiScope(scope) for scope in s.oidc_default_scopes),
+            admin_emails=s.oidc_admin_emails,
+            admin_roles=s.oidc_admin_roles,
+            admin_subjects=s.oidc_admin_subjects,
+            allow_guest_users=s.oidc_allow_guest_users,
+            require_email_verified=s.oidc_require_email_verified,
+            identity_claims=s.oidc_identity_claims,
+            leeway_seconds=s.oidc_leeway_seconds,
+            tenants=oidc_tenants,
+            legacy_principal_id=s.uses_legacy_scalar_oidc(),
+        )
         provider = services.authenticator.get_provider("oidc")
         if isinstance(provider, OidcJwtAuthProvider):
-            s = services.settings
-            updated_cfg = OidcProviderConfig(
-                enabled=True,
-                issuer_url=s.oidc_issuer_url,
-                jwks_url=s.oidc_jwks_url,
-                audience=s.oidc_audience,
-                audiences=s.resolved_oidc_audiences(),
-                allowed_client_ids=s.oidc_allowed_client_ids,
-                allowed_emails=s.oidc_allowed_emails,
-                allowed_domains=s.oidc_allowed_domains,
-                default_scopes=tuple(ApiScope(scope) for scope in s.oidc_default_scopes),
-                admin_emails=s.oidc_admin_emails,
-                admin_roles=s.oidc_admin_roles,
-                admin_subjects=s.oidc_admin_subjects,
-                allow_guest_users=s.oidc_allow_guest_users,
-                require_email_verified=s.oidc_require_email_verified,
-                identity_claims=s.oidc_identity_claims,
-                leeway_seconds=s.oidc_leeway_seconds,
-            )
             provider.reconfigure(updated_cfg)
+        elif oidc_tenants:
+            services.authenticator.register_provider(OidcJwtAuthProvider(updated_cfg))
+    sync_orchestrator_settings(services)
     smtp = services.settings.logging.alert_smtp
     if smtp.enabled and smtp.use_admin_emails_fallback and not smtp.to_addresses:
         apply_live_alerting(services)
@@ -102,12 +109,16 @@ def apply_live_cors(services: AppServices) -> None:
 def apply_live_limits(services: AppServices) -> None:
     """Hot-swap rate limits, queue bounds, upload size, and log level in place."""
     s = services.settings
-    services.rate_limiter.reconfigure(requests_per_minute=s.rate_limit_rpm)
+    services.rate_limiter.reconfigure(
+        requests_per_minute=s.rate_limit_rpm,
+        tenant_requests_per_minute=s.tenant_rate_limit_rpm,
+    )
     services.ip_rate_limiter.reconfigure(requests_per_minute=s.ip_rate_limit_rpm)
     if isinstance(services.spooler, InferenceSpooler):
         services.spooler.reconfigure(
             max_queued_jobs=s.max_queued_jobs,
             max_queued_jobs_per_principal=s.max_queued_jobs_per_principal,
+            max_queued_jobs_per_tenant=s.max_queued_jobs_per_tenant,
         )
     if isinstance(services.blob_store, LocalBlobStore):
         services.blob_store.set_max_upload_bytes(s.max_upload_bytes)
@@ -142,7 +153,7 @@ def build_alerting_response(settings: LaiSettings) -> AlertingConfigResponse:
     """Build redacted AlertingConfigResponse from current settings."""
     log_cfg = settings.logging
     smtp = log_cfg.alert_smtp
-    recipients = resolve_smtp_recipients(smtp, settings.oidc_admin_emails)
+    recipients = resolve_smtp_recipients(smtp, settings.resolved_admin_emails())
     return AlertingConfigResponse(
         alert_cooldown_seconds=log_cfg.alert_cooldown_seconds,
         alert_on_timeouts=log_cfg.alert_on_timeouts,
@@ -169,14 +180,26 @@ def build_alerting_response(settings: LaiSettings) -> AlertingConfigResponse:
     )
 
 
-def build_oidc_response(settings: LaiSettings) -> OidcRuntimeConfigResponse:
+def build_oidc_response(
+    settings: LaiSettings,
+    *,
+    boot_allowed_oidc_issuers: frozenset[str] | None = None,
+) -> OidcRuntimeConfigResponse:
     """Build OidcRuntimeConfigResponse from current settings."""
     providers = {provider.strip().lower() for provider in settings.auth_providers}
-    enabled = settings.oidc_enabled or "oidc" in providers
+    resolved_tenants = settings.resolved_oidc_tenants()
+    enabled = bool(resolved_tenants) or settings.oidc_enabled or "oidc" in providers
+    allowed_issuers = (
+        sorted(boot_allowed_oidc_issuers)
+        if boot_allowed_oidc_issuers
+        else sorted(settings.resolved_allowed_oidc_issuers())
+    )
     return OidcRuntimeConfigResponse(
         enabled=enabled,
         issuer_url=settings.oidc_issuer_url,
         jwks_url=settings.oidc_jwks_url,
+        allowed_oidc_issuers=allowed_issuers,
+        oidc_tenants=[OidcTenantRuntimeResponse.from_config(t) for t in resolved_tenants],
         oidc_audiences=list(settings.resolved_oidc_audiences()),
         oidc_allowed_client_ids=list(settings.oidc_allowed_client_ids),
         oidc_allowed_emails=list(settings.oidc_allowed_emails),
@@ -204,12 +227,17 @@ def build_cors_response(settings: LaiSettings) -> CorsRuntimeConfigResponse:
 def build_limits_response(settings: LaiSettings) -> LimitsRuntimeConfigResponse:
     """Build LimitsRuntimeConfigResponse from current settings."""
     return LimitsRuntimeConfigResponse(
+        edge_mode=settings.edge_mode,
         rate_limit_rpm=settings.rate_limit_rpm,
+        tenant_rate_limit_rpm=settings.tenant_rate_limit_rpm,
         ip_rate_limit_rpm=settings.ip_rate_limit_rpm,
         max_projects_per_principal=settings.max_projects_per_principal,
         max_storage_bytes_per_principal=settings.max_storage_bytes_per_principal,
+        max_projects_per_tenant=settings.max_projects_per_tenant,
+        max_storage_bytes_per_tenant=settings.max_storage_bytes_per_tenant,
         max_queued_jobs=settings.max_queued_jobs,
         max_queued_jobs_per_principal=settings.max_queued_jobs_per_principal,
+        max_queued_jobs_per_tenant=settings.max_queued_jobs_per_tenant,
         max_upload_bytes=settings.max_upload_bytes,
         keepalive_interval_seconds=settings.keepalive_interval_seconds,
         json_keepalive_threshold_seconds=settings.json_keepalive_threshold_seconds,
