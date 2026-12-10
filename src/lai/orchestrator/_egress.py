@@ -36,6 +36,9 @@ if TYPE_CHECKING:
     from lai.ports.guardrails import GuardrailPipelinePort
 
 
+_BACKEND_UNAVAILABLE_POLICY = "guardrail_backend_unavailable"
+
+
 @dataclass(frozen=True, slots=True)
 class EgressContext:
     """Correlation and configuration context for one turn's output egress scan."""
@@ -46,6 +49,7 @@ class EgressContext:
     session_id: str
     project_id: str
     principal_id: str
+    tenant_id: str | None = None
     revoke_approval: Callable[[str, str], Awaitable[None]] | None = None
 
 
@@ -192,6 +196,7 @@ async def evaluate_turn_egress(
             session_id=ctx.session_id,
             project_id=ctx.project_id,
             principal_id=ctx.principal_id,
+            tenant_id=ctx.tenant_id,
         )
     except BaseException:
         await _revoke_pending_approvals(ctx, outcome)
@@ -225,6 +230,15 @@ async def evaluate_turn_egress(
     return EgressGateResult(blocked=False)
 
 
+def _extract_buffered_texts(
+    buffered_deltas: Sequence[OrchestratorEvent],
+) -> tuple[list[str], list[str]]:
+    """Split buffered content and thinking delta strings for egress evaluation."""
+    buffered_content = [ev.delta for ev in buffered_deltas if isinstance(ev, ContentDeltaEvent)]
+    buffered_thinking = [ev.delta for ev in buffered_deltas if isinstance(ev, ThinkingDeltaEvent)]
+    return buffered_content, buffered_thinking
+
+
 async def finalize_stream_with_egress(
     *,
     stream: AsyncGenerator[OrchestratorEvent | TurnOutcome],
@@ -246,8 +260,7 @@ async def finalize_stream_with_egress(
             yield item
 
     resolved = outcome or TurnOutcome(content="", thinking="", citations=(), usage=TokenUsage())
-    buffered_content = [ev.delta for ev in buffered_deltas if isinstance(ev, ContentDeltaEvent)]
-    buffered_thinking = [ev.delta for ev in buffered_deltas if isinstance(ev, ThinkingDeltaEvent)]
+    buffered_content, buffered_thinking = _extract_buffered_texts(buffered_deltas)
     egress = await evaluate_turn_egress(
         ctx,
         resolved,
@@ -262,13 +275,14 @@ async def finalize_stream_with_egress(
             content=egress.refusal_text,
             usage=resolved.usage,
         )
-        blocked_outcome = TurnOutcome(
-            content="",
-            thinking="",
-            citations=(),
-            usage=resolved.usage,
-        )
-        await persist_assistant(refusal_msg, blocked_outcome)
+        if egress.violated_policy != _BACKEND_UNAVAILABLE_POLICY:
+            blocked_outcome = TurnOutcome(
+                content="",
+                thinking="",
+                citations=(),
+                usage=resolved.usage,
+            )
+            await persist_assistant(refusal_msg, blocked_outcome)
         yield ContentDeltaEvent(delta=egress.refusal_text)
         yield TurnCompletedEvent(
             output=TurnOutput(

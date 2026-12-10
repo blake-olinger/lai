@@ -75,6 +75,7 @@ async def scan_turn_guardrails(
     turn_input: TurnInput,
     *,
     principal_id: str,
+    tenant_id: str | None = None,
     session: Session | None = None,
 ) -> GuardrailDecision | None:
     """Scan session/turn system prompts, extra prompts, and user_message; return first BLOCK."""
@@ -94,6 +95,7 @@ async def scan_turn_guardrails(
             session_id=turn_input.session_id,
             project_id=turn_input.project_id,
             principal_id=principal_id,
+            tenant_id=tenant_id,
         )
         if decision.verdict is GuardrailVerdict.BLOCK:
             return decision
@@ -118,7 +120,10 @@ async def handle_guardrail_block(
         raise GuardrailBlockedError(
             deps.settings.guardrails.refusal_text,
             violated_policy=decision.violated_policy,
-            details={"provider": decision.provider},
+            details={
+                "provider": decision.provider,
+                "direction": decision.direction.value,
+            },
         )
 
     refusal_text = deps.settings.guardrails.refusal_text

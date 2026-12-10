@@ -26,6 +26,7 @@ from lai.orchestrator.prompts import build_system_prompt, format_direct_files_co
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
 
+    from lai.config.settings import LaiSettings
     from lai.domain.auth import AuthPrincipal
     from lai.domain.chat import Message, TurnInput
     from lai.domain.files import FileRecord
@@ -44,6 +45,7 @@ class DirectDeps:
     blob_store: BlobStorePort
     inference_provider: InferenceProviderPort
     spooler: InferenceSpoolerPort
+    settings: LaiSettings | None = None
 
 
 _MIN_DIRECT_TOKENS = 256
@@ -159,12 +161,22 @@ async def run_direct_stream(  # noqa: PLR0913
         stream=True,
         enable_thinking=turn_input.enable_thinking,
     )
+    quotas = (
+        deps.settings.quotas_for_tenant(principal.tenant_id) if deps.settings is not None else None
+    )
     lease_req = LeaseRequest(
         session_id=turn_input.session_id,
         project_id=turn_input.project_id,
         principal_id=principal.principal_id,
+        tenant_id=principal.tenant_id,
         priority=JobPriority.INTERACTIVE,
         bypass_principal_quota=principal.has_scope(ApiScope.ADMIN),
+        max_queued_jobs_per_principal=(
+            quotas.max_queued_jobs_per_user if quotas is not None else None
+        ),
+        max_queued_jobs_per_tenant=(
+            quotas.max_queued_jobs_per_tenant if quotas is not None else None
+        ),
     )
     acc = StreamedInferenceAccumulator()
     async for event in stream_leased_inference(

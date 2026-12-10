@@ -95,6 +95,7 @@ class TurnOrchestrator(OrchestratorPort):
             blob_store=blob_store,
             inference_provider=inference_provider,
             spooler=spooler,
+            settings=settings,
         )
         self._retrieval_deps = RetrievalDeps(
             file_repo=file_repo,
@@ -122,17 +123,20 @@ class TurnOrchestrator(OrchestratorPort):
             window_tokens=settings.map_window_tokens,
             overlap_tokens=settings.map_window_overlap_tokens,
             max_windows=settings.map_max_windows,
+            settings=settings,
         )
 
     def update_settings(self, settings: LaiSettings) -> None:
         """Refresh orchestrator settings snapshot in place for subsequent turns."""
         self._settings = settings
         self._prep_deps = replace(self._prep_deps, settings=settings)
+        self._direct_deps.settings = settings
         self._resume_deps.settings = settings
         self._aggregator.update_budgets(
             window_tokens=settings.map_window_tokens,
             overlap_tokens=settings.map_window_overlap_tokens,
             max_windows=settings.map_max_windows,
+            settings=settings,
         )
 
     async def run_turn_stream(
@@ -145,6 +149,7 @@ class TurnOrchestrator(OrchestratorPort):
             session_id=turn_input.session_id,
             project_id=turn_input.project_id,
             principal_id=principal.principal_id,
+            tenant_id=principal.tenant_id,
             component="orchestrator",
         ):
             async with self._session_gate.acquire(turn_input.session_id):
@@ -153,6 +158,7 @@ class TurnOrchestrator(OrchestratorPort):
                     self._guardrail_pipeline,
                     turn_input,
                     principal_id=principal.principal_id,
+                    tenant_id=principal.tenant_id,
                     session=session,
                 )
                 if blocked is not None:
@@ -251,6 +257,7 @@ class TurnOrchestrator(OrchestratorPort):
             session_id=turn_input.session_id,
             project_id=turn_input.project_id,
             principal_id=principal.principal_id,
+            tenant_id=principal.tenant_id,
             revoke_approval=_revoke_approval,
         )
 
@@ -333,6 +340,7 @@ class TurnOrchestrator(OrchestratorPort):
                 target_files=prep.target_files,
                 session_system_prompt=prep.session_prompt,
                 existing_messages=prep.existing_messages,
+                settings=self._settings,
             )
 
         async for item in stream:

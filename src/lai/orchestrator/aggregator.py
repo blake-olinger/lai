@@ -41,6 +41,7 @@ from lai.orchestrator.windower import (
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
 
+    from lai.config.settings import LaiSettings
     from lai.domain.auth import AuthPrincipal
     from lai.domain.chat import TurnInput
     from lai.domain.files import FileRecord
@@ -71,6 +72,7 @@ class MapReduceAggregator:
         overlap_tokens: int = DEFAULT_OVERLAP_TOKENS,
         compression_threshold_tokens: int = DEFAULT_COMPRESSION_THRESHOLD_TOKENS,
         max_windows: int = DEFAULT_MAX_WINDOWS,
+        settings: LaiSettings | None = None,
     ) -> None:
         self._blob_store = blob_store
         self._inference_provider = inference_provider
@@ -80,6 +82,7 @@ class MapReduceAggregator:
         self._overlap_tokens = overlap_tokens
         self._compression_threshold_tokens = compression_threshold_tokens
         self._max_windows = max(1, max_windows)
+        self._settings = settings
         self._log = get_component_logger("orchestrator")
 
     def update_budgets(
@@ -88,11 +91,14 @@ class MapReduceAggregator:
         window_tokens: int,
         overlap_tokens: int,
         max_windows: int,
+        settings: LaiSettings | None = None,
     ) -> None:
-        """Refresh Map-Reduce window size, overlap, and ceiling budgets in place."""
+        """Refresh Map-Reduce window size, overlap, ceiling budgets, and settings in place."""
         self._window_tokens = window_tokens
         self._overlap_tokens = overlap_tokens
         self._max_windows = max(1, max_windows)
+        if settings is not None:
+            self._settings = settings
 
     async def _collect_windows_and_summaries(
         self,
@@ -140,7 +146,7 @@ class MapReduceAggregator:
         file_summary_text: str,
     ) -> tuple[str, TokenUsage]:
         """Acquire one MAP_REDUCE lease and extract concise findings for one window."""
-        lease_req = build_map_reduce_lease(turn_input, principal)
+        lease_req = build_map_reduce_lease(turn_input, principal, settings=self._settings)
         request = InferenceRequest(
             model=model_profile.name,
             messages=build_map_window_messages(
@@ -176,7 +182,7 @@ class MapReduceAggregator:
         usage = TokenUsage()
         total_batches = len(batches)
         for idx, batch in enumerate(batches):
-            lease_req = build_map_reduce_lease(turn_input, principal)
+            lease_req = build_map_reduce_lease(turn_input, principal, settings=self._settings)
             request = InferenceRequest(
                 model=model_profile.name,
                 messages=build_compression_messages(
@@ -218,7 +224,7 @@ class MapReduceAggregator:
         effective_max_tokens = (
             turn_input.max_tokens if turn_input.max_tokens is not None else profile.max_tokens
         )
-        lease_req = build_map_reduce_lease(turn_input, params.principal)
+        lease_req = build_map_reduce_lease(turn_input, params.principal, settings=self._settings)
         request = InferenceRequest(
             model=profile.name,
             messages=reduce_messages,

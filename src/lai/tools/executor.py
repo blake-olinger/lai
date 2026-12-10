@@ -142,7 +142,6 @@ class GuardedToolExecutor(ToolExecutorPort):
         tenant_id: str | None = None,
     ) -> ToolResult:
         """Validate, sanitize, guardrail-scan, and consume an approved client tool lease."""
-        del tenant_id
         return await submit_client_tool_result(
             audit_repo=self._audit_repo,
             guardrail_pipeline=self._guardrail_pipeline,
@@ -151,6 +150,7 @@ class GuardedToolExecutor(ToolExecutorPort):
             result=result,
             principal_id=principal_id,
             is_admin=is_admin,
+            tenant_id=tenant_id,
             max_output_chars=self._max_output_chars,
             max_payload_bytes=self._max_payload_bytes,
         )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -326,3 +327,61 @@ async def test_client_result_guardrails_errors_and_expiry(tmp_path: Path) -> Non
         assert expired_after is not None
         assert expired_after.status is ApprovalStatus.EXPIRED
         assert repo.audits[-1].error == "approval_expired"
+
+
+async def test_client_result_guardrails_propagate_tenant_id_to_tool_output_audit(
+    tmp_path: Path,
+) -> None:
+    """submit_client_result threads tenant_id into TOOL_OUTPUT guardrail evaluation and audit."""
+    repo = _FakeToolAuditRepo()
+    client_map = _client_specs()
+    glogs = tmp_path / "glogs"
+    with CompositeGuardrailPipeline(
+        GuardrailConfig(enabled=True, block_mode=GuardrailBlockMode.REFUSAL_MESSAGE),
+        providers=[_SubstringBlocker()],
+        log_dir=glogs,
+    ) as pipeline:
+        executor = GuardedToolExecutor(repo, guardrail_pipeline=pipeline, lease_ttl_seconds=60.0)
+
+        with pytest.raises(ClientToolDispatchError) as ok_exc:
+            await executor.invoke(
+                "read_local",
+                {"path": "ok.py"},
+                _cli_ctx(ApiScope.TOOLS_SAFE),
+                client_tools=client_map,
+            )
+        sanitized = await executor.submit_client_result(
+            ok_exc.value.approval_id,
+            "app_1",
+            ToolResult(tool_name="read_local", success=True, output="safe file output"),
+            principal_id="usr_1",
+            tenant_id="tenant-tools",
+        )
+        assert sanitized.output == "safe file output"
+
+        with pytest.raises(ClientToolDispatchError) as blk_exc:
+            await executor.invoke(
+                "read_local",
+                {"path": "bad.py"},
+                _cli_ctx(ApiScope.TOOLS_SAFE),
+                client_tools=client_map,
+            )
+        with pytest.raises(GuardrailBlockedError) as guard_exc:
+            await executor.submit_client_result(
+                blk_exc.value.approval_id,
+                "app_1",
+                ToolResult(tool_name="read_local", success=True, output="INJECT_SYSTEM payload"),
+                principal_id="usr_1",
+                tenant_id="tenant-tools",
+            )
+        assert guard_exc.value.details["direction"] == "tool_output"
+
+    audit_entries = [
+        json.loads(line)
+        for line in (glogs / "prompts_audit.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(audit_entries) == 2
+    assert all(entry["direction"] == "tool_output" for entry in audit_entries)
+    assert all(entry["tenant_id"] == "tenant-tools" for entry in audit_entries)
+    assert [entry["verdict"] for entry in audit_entries] == ["allow", "block"]

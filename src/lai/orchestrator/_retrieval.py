@@ -21,6 +21,7 @@ from lai.orchestrator._tool_loop import MAX_TOOL_ITERATIONS, ToolLoopParams, run
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Sequence
 
+    from lai.config.settings import LaiSettings
     from lai.domain.auth import AuthPrincipal
     from lai.domain.chat import Message, TurnInput
     from lai.domain.files import FileRecord
@@ -39,6 +40,7 @@ async def run_retrieval_stream(  # noqa: PLR0913
     target_files: Sequence[FileRecord],
     session_system_prompt: str | None = None,
     existing_messages: Sequence[Message] = (),
+    settings: LaiSettings | None = None,
 ) -> AsyncGenerator[OrchestratorEvent | TurnOutcome]:
     """Execute Retrieval search, bounded client-tool loop, and final streamed answer."""
     yield ProgressEvent(stage="retrieval", message="Searching indexed project files.")
@@ -85,12 +87,20 @@ async def run_retrieval_stream(  # noqa: PLR0913
     client_tools_map = (
         {spec.name: spec for spec in turn_input.client_tools} if turn_input.client_app_id else {}
     )
+    quotas = settings.quotas_for_tenant(principal.tenant_id) if settings is not None else None
     lease_req = LeaseRequest(
         session_id=turn_input.session_id,
         project_id=turn_input.project_id,
         principal_id=principal.principal_id,
+        tenant_id=principal.tenant_id,
         priority=JobPriority.INTERACTIVE,
         bypass_principal_quota=principal.has_scope(ApiScope.ADMIN),
+        max_queued_jobs_per_principal=(
+            quotas.max_queued_jobs_per_user if quotas is not None else None
+        ),
+        max_queued_jobs_per_tenant=(
+            quotas.max_queued_jobs_per_tenant if quotas is not None else None
+        ),
     )
     async for item in run_tool_loop(
         ToolLoopParams(

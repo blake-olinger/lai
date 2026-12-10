@@ -163,6 +163,7 @@ async def submit_tool_result(
             raw_result,
             principal_id=principal.principal_id,
             is_admin=is_admin_principal(principal),
+            tenant_id=principal.tenant_id,
         )
     except GuardrailBlockedError as exc:
         policy = exc.violated_policy or "policy"

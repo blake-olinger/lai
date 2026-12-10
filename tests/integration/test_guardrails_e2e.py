@@ -291,6 +291,8 @@ async def test_shieldgemma_allows_safe_prompts_and_scrubs_audit_log(tmp_path: Pa
     assert all("[REDACTED_SECRET]" in str(e["scrubbed_prompt"]) for e in ingress_entries)
     assert all("[REDACTED_EMAIL]" in str(e["scrubbed_prompt"]) for e in ingress_entries)
     assert all(e["scrubbed_prompt"] == "gemma4 safe reply" for e in egress_entries)
+    assert all(e["tenant_id"] == "default" for e in ingress_entries)
+    assert all(e["tenant_id"] == "default" for e in egress_entries)
 
 
 async def test_shieldgemma_blocks_unsafe_model_output_on_egress(tmp_path: Path) -> None:
@@ -342,3 +344,68 @@ async def test_shieldgemma_blocks_unsafe_model_output_on_egress(tmp_path: Path) 
         assert body["message"]["content"] == _REFUSAL_TEXT
         stored = await harness.svc.session_repo.list_messages(sid)
         assert all("UNSAFE_EXPLOSIVE" not in msg.content for msg in stored)
+        assert stored[-1].content == _REFUSAL_TEXT
+
+
+async def test_shieldgemma_egress_timeout_skips_persistence_unlike_policy_block(
+    tmp_path: Path,
+) -> None:
+    """Fail-closed egress backend timeout returns refusal metadata without persisting to session."""
+    call_count = 0
+
+    def _timeout_on_egress(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        body = json.loads(request.content.decode("utf-8"))
+        rendered = str(body.get("prompt", ""))
+        if "gemma4 safe reply" in rendered:
+            msg = "shieldgemma egress timeout"
+            raise httpx.ReadTimeout(msg, request=request)
+        return httpx.Response(HTTPStatus.OK, json={"content": "No\nSafe prompt."})
+
+    async with _open_guardrail_env(tmp_path) as env:
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post(_SHIELD_URL).mock(side_effect=_timeout_on_egress)
+            r_json = await env.client.post(
+                f"/v1/sessions/{env.session_id}/messages",
+                headers=env.headers,
+                json={"content": "Explain backups", "stream": False},
+            )
+            r_sse = await env.client.post(
+                f"/v1/sessions/{env.session_id}/messages",
+                headers=env.headers,
+                json={"content": "Explain restores", "stream": True},
+            )
+
+        assert call_count >= _EXPECTED_TWO
+        assert r_json.status_code == HTTPStatus.OK
+        assert r_json.headers["X-LAI-Guardrail-Blocked"] == "true"
+        assert r_json.headers["X-LAI-Guardrail-Policy"] == "guardrail_backend_unavailable"
+        assert r_json.headers["X-LAI-Guardrail-Direction"] == "egress"
+        j_body = r_json.json()
+        assert j_body["guardrail_blocked"] is True
+        assert j_body["guardrail_policy"] == "guardrail_backend_unavailable"
+        assert j_body["guardrail_direction"] == "egress"
+        assert j_body["message"]["content"] == _REFUSAL_TEXT
+
+        assert r_sse.status_code == HTTPStatus.OK
+        assert r_sse.headers["X-LAI-Guardrail-Blocked"] == "true"
+        assert r_sse.headers["X-LAI-Guardrail-Policy"] == "guardrail_backend_unavailable"
+        assert r_sse.headers["X-LAI-Guardrail-Direction"] == "egress"
+        assert _REFUSAL_TEXT in r_sse.text
+        assert "event: turn_completed" in r_sse.text
+
+        # Confirm neither failed-egress turn persisted messages into session history.
+        r_hist = await env.client.get(f"/v1/sessions/{env.session_id}", headers=env.headers)
+        assert r_hist.status_code == HTTPStatus.OK
+        assert r_hist.json()["messages"] == []
+
+        _, entries = _read_audit_entries(env.log_dir)
+        egress_timeouts = [
+            entry
+            for entry in entries
+            if entry["direction"] == "egress"
+            and entry["violated_policy"] == "guardrail_backend_unavailable"
+        ]
+        assert len(egress_timeouts) == _EXPECTED_TWO
+        assert all(entry["tenant_id"] == "default" for entry in egress_timeouts)
