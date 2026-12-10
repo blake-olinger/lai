@@ -8,6 +8,7 @@ from lai.domain.base import utc_now
 from lai.domain.client_apps import ClientAppRecord
 from lai.domain.errors import ValidationFailedError
 from lai.domain.ids import new_client_app_id
+from lai.domain.tenancy import normalize_oidc_identifier, validate_tenant_id
 from lai.domain.tools import PermissionTier, ToolExecutionTarget, ToolSpec
 
 if TYPE_CHECKING:
@@ -63,20 +64,26 @@ def build_client_app(  # noqa: PLR0913
     registered_tools: Sequence[ToolSpec] = (),
     allowed_project_ids: Sequence[str] = (),
     *,
+    tenant_id: str = "default",
     expires_at: datetime | None = None,
     app_id: str | None = None,
     created_at: datetime | None = None,
 ) -> ClientAppRecord:
-    """Build a client app record bound to an OAuth client ID with CLIENT-targeted tools."""
+    """Build a tenant-scoped client app record with normalized OAuth client ID and CLIENT tools."""
     stripped_name = name.strip()
     if not stripped_name:
         msg = "Client app name must not be empty."
         raise ValidationFailedError(msg, details={"field": "name"})
 
-    stripped_oauth_client_id = oauth_client_id.strip()
-    if not stripped_oauth_client_id:
+    normalized_oauth_client_id = normalize_oidc_identifier(oauth_client_id)
+    if not normalized_oauth_client_id:
         msg = "OAuth client ID must not be empty."
         raise ValidationFailedError(msg, details={"field": "oauth_client_id"})
+
+    try:
+        validated_tenant_id = validate_tenant_id(tenant_id)
+    except ValueError as exc:
+        raise ValidationFailedError(str(exc), details={"field": "tenant_id"}) from exc
 
     dedup_tiers = _normalize_allowed_tiers(allowed_tiers)
     cleaned_projects = _normalize_project_ids(allowed_project_ids)
@@ -85,7 +92,8 @@ def build_client_app(  # noqa: PLR0913
     return ClientAppRecord(
         id=app_id or new_client_app_id(),
         name=stripped_name,
-        oauth_client_id=stripped_oauth_client_id,
+        tenant_id=validated_tenant_id,
+        oauth_client_id=normalized_oauth_client_id,
         allowed_tiers=dedup_tiers,
         registered_tools=normalized_tools,
         allowed_project_ids=cleaned_projects,

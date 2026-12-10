@@ -121,7 +121,7 @@ def _oidc_cfg(**updates: object) -> OidcProviderConfig:
 def test_config_defaults_and_validation_bounds() -> None:
     """CloudflareEdgeConfig and OidcProviderConfig enforce defaults and validation bounds."""
     cf, od = CloudflareEdgeConfig(), OidcProviderConfig()
-    assert (cf.enabled, cf.jwks_timeout_seconds) == (False, _TIMEOUT)
+    assert (cf.enabled, cf.exempt_loopback, cf.jwks_timeout_seconds) == (False, True, _TIMEOUT)
     assert (cf.jwks_cache_ttl_seconds, cf.min_jwks_refresh_interval_seconds) == (
         _CF_TTL,
         _COOLDOWN,
@@ -161,8 +161,46 @@ async def test_cloudflare_service_tokens_headers_algs_and_issuer_variants() -> N
     es_tok = _cf_tok(iss=_CF_ISSUER, aud="cf-aud")
     other_ec, _ = _make_jwk("ES256", "ec-cf")
     expired_ts = int((datetime.now(UTC) - timedelta(minutes=2)).timestamp())
+    # Forwarding CF-Access-Client-Id alongside a valid Cf-Access-Jwt-Assertion succeeds.
+    await verifier.verify_edge(
+        RequestCredentials(
+            headers={"CF-Access-Client-Id": "cf-id", "Cf-Access-Jwt-Assertion": es_tok}
+        )
+    )
+    # In JWT-configured mode, JWT is checked before service token even if both are present.
+    await verifier.verify_edge(
+        RequestCredentials(
+            headers={
+                "CF-Access-Client-Id": "wrong",
+                "CF-Access-Client-Secret": "wrong",
+                "Cf-Access-Jwt-Assertion": es_tok,
+            }
+        )
+    )
+    # Service-token-only config (no team_domain/jwks/jwt_verifier) verifies service token first
+    # when both client-id and client-secret are supplied, even if an assertion header is present.
+    svc_only_verifier = CloudflareEdgeVerifier(
+        CloudflareEdgeConfig(enabled=True, client_id="cf-id", client_secret=secret)
+    )
+    await svc_only_verifier.verify_edge(
+        RequestCredentials(
+            headers={
+                "CF-Access-Client-Id": "cf-id",
+                "CF-Access-Client-Secret": secret,
+                "Cf-Access-Jwt-Assertion": "ignored-in-service-token-only-mode",
+            }
+        )
+    )
+    await _expect_cf_err(
+        svc_only_verifier,
+        RequestCredentials(
+            headers={"CF-Access-Client-Id": "cf-id", "Cf-Access-Jwt-Assertion": es_tok}
+        ),
+        "not loaded",
+    )
+
     for h in (
-        {"CF-Access-Client-Id": "cf-id", "Cf-Access-Jwt-Assertion": es_tok},
+        {"CF-Access-Client-Id": "cf-id"},
         {"CF-Access-Client-Secret": secret},
         {"CF-Access-Client-Id": "wrong", "CF-Access-Client-Secret": secret},
         {"Cf-Access-Jwt-Assertion": ""},

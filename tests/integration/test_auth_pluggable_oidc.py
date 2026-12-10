@@ -152,7 +152,14 @@ async def test_composite_auth_api_key_google_oidc_and_cloudflare_edge(tmp_path: 
 
         with respx.mock(assert_all_called=True) as mock:
             mock.get(_JWKS_URL).respond(S.OK, json={"keys": [rsa_jwk]})
-            for extra in ({}, {"CF-Access-Client-Id": _CF_ID, "CF-Access-Client-Secret": "bad"}):
+            # Direct loopback calls without any cf-*/cdn-loop headers are exempt by default.
+            assert await _get_code(client, bearer_headers(plaintext)) == S.OK
+            # Proxied Cloudflare headers or invalid CF Access credentials fail closed with 401.
+            for extra in (
+                {"CF-Connecting-IP": "198.51.100.10"},
+                {"CDN-Loop": "cloudflare"},
+                {"CF-Access-Client-Id": _CF_ID, "CF-Access-Client-Secret": "bad"},
+            ):
                 assert await _get_code(client, bearer_headers(plaintext, **extra)) == S.UNAUTHORIZED
 
             key_hdrs = bearer_headers(plaintext, **cf_hdrs)
@@ -246,6 +253,12 @@ async def test_cloudflare_dual_mode_prewarm_and_malformed_jwk_asgi(tmp_path: Pat
             key, _ = await _mint_app_key(app, "dual", (ApiScope.PROJECTS_READ,))
             for h, code in (
                 (bearer_headers(key, **{"Cf-Access-Jwt-Assertion": cf_jwt}), S.OK),
+                (
+                    bearer_headers(
+                        key, **{"CF-Access-Client-Id": _CF_ID, "Cf-Access-Jwt-Assertion": cf_jwt}
+                    ),
+                    S.OK,
+                ),
                 (bearer_headers(key, **{"CF-Access-Client-Id": _CF_ID}), S.UNAUTHORIZED),
                 (bearer_headers(key, **{"Cf-Access-Jwt-Assertion": bad_jwt}), S.UNAUTHORIZED),
             ):

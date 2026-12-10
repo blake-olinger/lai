@@ -348,3 +348,126 @@ async def test_token_bucket_rate_limiter_enforces_burst_refill_and_isolation() -
     now = 11.0
     await limiter.acquire("usr_a")
     await limiter.acquire("usr_c")
+
+
+async def test_cloudflare_loopback_exemption_boundaries() -> None:
+    """CloudflareEdgeVerifier exempts loopback ONLY when exempt_loopback=True and no CF headers."""
+    edge_cred = secrets.token_hex(16)
+    cfg = CloudflareEdgeConfig(
+        enabled=True,
+        exempt_loopback=True,
+        client_id="cf-id",
+        client_secret=edge_cred,
+    )
+    verifier = CloudflareEdgeVerifier(cfg)
+
+    for loopback_host in ("127.0.0.1", "::1"):
+        await verifier.verify_edge(RequestCredentials(client_host=loopback_host, headers={}))
+        await verifier.verify_edge(
+            RequestCredentials(
+                client_host=loopback_host,
+                headers={"Authorization": "Bearer lai_sk_test", "X-Request-Id": "req-1"},
+            )
+        )
+        for cf_hdrs in (
+            {"CF-Connecting-IP": "198.51.100.1"},
+            {"CF-Ray": "abc123"},
+            {"cf-ipcountry": "US"},
+            {"CDN-Loop": "cloudflare"},
+            {"cdn-loop": ""},
+            {"CF-Access-Client-Id": "cf-id"},
+        ):
+            with pytest.raises(AuthenticationError):
+                await verifier.verify_edge(
+                    RequestCredentials(client_host=loopback_host, headers=cf_hdrs)
+                )
+
+    for non_loopback in (None, "", "10.0.0.5", "127.0.0.2", "localhost"):
+        with pytest.raises(AuthenticationError):
+            await verifier.verify_edge(RequestCredentials(client_host=non_loopback, headers={}))
+
+    strict_verifier = CloudflareEdgeVerifier(cfg.model_copy(update={"exempt_loopback": False}))
+    for host in ("127.0.0.1", "::1"):
+        with pytest.raises(AuthenticationError):
+            await strict_verifier.verify_edge(RequestCredentials(client_host=host, headers={}))
+        await strict_verifier.verify_edge(
+            RequestCredentials(
+                client_host=host,
+                headers={"CF-Access-Client-Id": "cf-id", "CF-Access-Client-Secret": edge_cred},
+            )
+        )
+
+
+async def test_token_bucket_two_tier_rate_limiting_and_non_drain_atomicity() -> None:
+    """acquire_two_tier checks both tiers before deducting, isolating user bursts and tenants."""
+    now = 100.0
+    limiter = TokenBucketRateLimiter(requests_per_minute=60, clock=lambda: now, max_buckets=2)
+
+    # Validation guards
+    with pytest.raises(ValueError, match="user_rpm"):
+        await limiter.acquire_two_tier("u1", "t1", user_rpm=0, tenant_rpm=10)
+    with pytest.raises(ValueError, match="tenant_rpm"):
+        await limiter.acquire_two_tier("u1", "t1", user_rpm=10, tenant_rpm=0)
+    for bad_tokens in (0.0, -1.0, 2.5):
+        with pytest.raises(ValueError, match="Requested token cost"):
+            await limiter.acquire_two_tier("u1", "t1", user_rpm=2, tenant_rpm=5, tokens=bad_tokens)
+    with pytest.raises(ValueError, match="Requested token cost"):
+        await limiter.acquire_two_tier("u1", "t1", user_rpm=5, tenant_rpm=2, tokens=2.5)
+
+    # Tenant t1 has tenant_rpm=3, each user has user_rpm=2.
+    await limiter.acquire_two_tier("usr_a", "t1", user_rpm=2, tenant_rpm=3)
+    await limiter.acquire_two_tier("usr_a", "t1", user_rpm=2, tenant_rpm=3)
+
+    # usr_a is now exhausted (0 user tokens left), while t1 still has 1 tenant token left.
+    # Repeated bursts from usr_a must fail with tier='user' and MUST NOT drain t1's remaining token.
+    for _ in range(5):
+        with pytest.raises(RateLimitExceededError) as exc_user:
+            await limiter.acquire_two_tier("usr_a", "t1", user_rpm=2, tenant_rpm=3)
+        assert exc_user.value.status_code == _HTTP_TOO_MANY
+        assert exc_user.value.details == {
+            "principal_id": "usr_a",
+            "tenant_id": "t1",
+            "tier": "user",
+        }
+        assert exc_user.value.retry_after_seconds == pytest.approx(30.0)
+
+    # usr_b in t1 consumes the 3rd and final tenant token cleanly.
+    await limiter.acquire_two_tier("usr_b", "t1", user_rpm=2, tenant_rpm=3)
+
+    # Next request from usr_b (has 1 user token left) fails on tenant tier (0 tenant tokens left),
+    # and MUST NOT consume usr_b's remaining user token.
+    with pytest.raises(RateLimitExceededError) as exc_tenant:
+        await limiter.acquire_two_tier("usr_b", "t1", user_rpm=2, tenant_rpm=3)
+    assert exc_tenant.value.details == {
+        "principal_id": "usr_b",
+        "tenant_id": "t1",
+        "tier": "tenant",
+    }
+    assert exc_tenant.value.retry_after_seconds == pytest.approx(20.0)
+
+    # Independent tenant t2 with its own RPM override is unaffected by t1 exhaustion.
+    await limiter.acquire_two_tier("usr_c", "t2", user_rpm=10, tenant_rpm=20)
+    # Same key name used for user and tenant stays isolated in separate maps.
+    await limiter.acquire_two_tier("t1", "t3", user_rpm=2, tenant_rpm=2)
+
+    # Advance 20s -> t1 refills exactly 1.0 token (3/60 * 20); usr_b still had 1.0 + refilled -> ok!
+    now += 20.0
+    await limiter.acquire_two_tier("usr_b", "t1", user_rpm=2, tenant_rpm=3)
+
+    # User-bucket churn (max_buckets=2) does not reset tenant bucket state; tenant eviction works.
+    now = 200.0
+    churn = TokenBucketRateLimiter(requests_per_minute=60, clock=lambda: now, max_buckets=1)
+    await churn.acquire_two_tier("u1", "shared-t", user_rpm=5, tenant_rpm=2)
+    await churn.acquire_two_tier("u2", "shared-t", user_rpm=5, tenant_rpm=2)
+    with pytest.raises(RateLimitExceededError) as exc_churn:
+        await churn.acquire_two_tier("u3", "shared-t", user_rpm=5, tenant_rpm=2)
+    assert exc_churn.value.details["tier"] == "tenant"
+
+    # Reconfigure clamps tenant buckets without clearing state and validates bounds.
+    with pytest.raises(ValueError, match="tenant_requests_per_minute"):
+        churn.reconfigure(requests_per_minute=10, tenant_requests_per_minute=0)
+    churn.reconfigure(requests_per_minute=10, tenant_requests_per_minute=1)
+    with pytest.raises(RateLimitExceededError):
+        await churn.acquire_two_tier("u3", "shared-t", user_rpm=5, tenant_rpm=1)
+    now += 60.0
+    await churn.acquire_two_tier("u3", "shared-t", user_rpm=5, tenant_rpm=1)

@@ -93,12 +93,42 @@ def test_client_app_security_generation_hashing_and_is_active() -> None:
     )
     assert rec.id.startswith(CLIENT_APP_ID_PREFIX)
     assert rec.name == "Desktop Helper"
+    assert rec.tenant_id == "default"
     assert rec.oauth_client_id == "google-desktop-cid"
     assert not hasattr(rec, "secret_prefix")
     assert not hasattr(rec, "secret_hash")
     assert rec.allowed_tiers == (PermissionTier.READ, PermissionTier.EXEC)
     assert rec.allowed_project_ids == ("prj_1", "prj_2")
     assert rec.registered_tools[0].execution_target is ToolExecutionTarget.CLIENT
+
+    # Tenant scoping and GUID normalization (RFC 4122 GUIDs lowercased; Google CIDs case-preserved)
+    entra_app = build_client_app(
+        "Entra BFF",
+        oauth_client_id="  AAAAAAAA-BBBB-4444-8888-CCCCCCCCCCCC  ",
+        tenant_id="acme.prod-1",
+    )
+    assert entra_app.tenant_id == "acme.prod-1"
+    assert entra_app.oauth_client_id == "aaaaaaaa-bbbb-4444-8888-cccccccccccc"
+
+    api_uri_app = build_client_app(
+        "Entra API URI",
+        oauth_client_id="  API://AAAAAAAA-BBBB-4444-8888-CCCCCCCCCCCC/User.Read  ",
+        tenant_id="acme-test",
+    )
+    assert api_uri_app.tenant_id == "acme-test"
+    assert api_uri_app.oauth_client_id == "api://aaaaaaaa-bbbb-4444-8888-cccccccccccc/User.Read"
+
+    google_case_app = build_client_app(
+        "Google Case",
+        oauth_client_id="  999-AbCdEf.apps.googleusercontent.com  ",
+        tenant_id="operator-google",
+    )
+    assert google_case_app.oauth_client_id == "999-AbCdEf.apps.googleusercontent.com"
+
+    for bad_tenant in ("", "   ", "AcmeProd", " acme ", "bad/tenant", "bad:tenant"):
+        with pytest.raises(ValidationFailedError) as exc_tid:
+            build_client_app("bad-tenant", oauth_client_id="cid-1", tenant_id=bad_tenant)
+        assert exc_tid.value.details == {"field": "tenant_id"}
 
     assert rec.is_active(now=now) is True
     assert rec.is_active(now=now + timedelta(days=7)) is False
