@@ -41,6 +41,7 @@ class PromptCheckContext:
     session_id: str | None
     project_id: str | None
     principal_id: str | None
+    tenant_id: str | None = None
 
     @classmethod
     def build(  # noqa: PLR0913
@@ -53,6 +54,7 @@ class PromptCheckContext:
         session_id: str | None,
         project_id: str | None,
         principal_id: str | None,
+        tenant_id: str | None = None,
     ) -> PromptCheckContext:
         """Compute text digest, scrubbed strings, direction, and effective correlation IDs."""
         return cls(
@@ -66,6 +68,7 @@ class PromptCheckContext:
             session_id=session_id,
             project_id=project_id,
             principal_id=principal_id,
+            tenant_id=tenant_id,
         )
 
     def elapsed_ms(self) -> float:
@@ -117,6 +120,7 @@ class PromptCheckContext:
             "session_id": self.session_id,
             "project_id": self.project_id,
             "principal_id": self.principal_id,
+            "tenant_id": self.tenant_id,
         }
 
 
@@ -135,6 +139,7 @@ def record_audit_and_log(
             session_id=ctx.session_id,
             project_id=ctx.project_id,
             principal_id=ctx.principal_id,
+            tenant_id=ctx.tenant_id,
             direction=decision.direction,
             verdict=decision.verdict,
             provider=decision.provider,

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 import httpx
 
+from lai.domain.errors import InferenceBackendError
 from lai.domain.guardrails import (
     GuardrailConfig,
     GuardrailDecision,
@@ -14,6 +17,7 @@ from lai.domain.guardrails import (
     GuardrailVerdict,
 )
 from lai.domain.inference import BackendHealth
+from lai.domain.observability import AlertCategory
 from lai.guardrails._chunking import (
     bisect_text,
     clip_prompt_context,
@@ -40,13 +44,16 @@ from lai.observability.scrubber import fingerprint_prompt, scrub_sensitive_text
 from lai.ports.guardrails import GuardrailProviderPort
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import AsyncGenerator, Callable, Sequence
+    from types import TracebackType
 
     from lai.domain.guardrails import SafetyPrinciple
 
 _MS_PER_SECOND = 1000.0
 _MAX_BISECTION_DEPTH = 4
 _MIN_EGRESS_BUDGET = 256
+_DEFAULT_MAX_CONNECTIONS = 8
+_DEFAULT_KEEPALIVE_CONNECTIONS = 4
 
 
 class ShieldGemmaCpuProvider(GuardrailProviderPort):
@@ -68,12 +75,26 @@ class ShieldGemmaCpuProvider(GuardrailProviderPort):
             tuple(output_principles) if output_principles is not None else OUTPUT_SAFETY_PRINCIPLES
         )
         self._client = client
+        self._owned_client: httpx.AsyncClient | None = None
+        self._eval_semaphore = asyncio.Semaphore(1)
+        self._in_flight = 0
+        self._queued_waiters = 0
         self._log = get_component_logger("guardrails")
 
     @property
     def name(self) -> str:
         """Return the identifier for this guardrail provider."""
         return "shieldgemma-2b-cpu"
+
+    @property
+    def principles(self) -> tuple[SafetyPrinciple, ...]:
+        """Return configured ingress safety principles."""
+        return self._principles
+
+    @property
+    def output_principles(self) -> tuple[SafetyPrinciple, ...]:
+        """Return configured egress safety principles."""
+        return self._output_principles
 
     @property
     def base_url(self) -> str:
@@ -83,6 +104,40 @@ class ShieldGemmaCpuProvider(GuardrailProviderPort):
     def reconfigure(self, config: GuardrailConfig) -> None:
         """Update guardrail policy parameters in place without restarting llama-server."""
         self._config = config
+
+    def _get_client(self) -> httpx.AsyncClient:
+        """Return injected client or lazily create a single persistent owned AsyncClient."""
+        if self._client is not None:
+            return self._client
+        if self._owned_client is None or self._owned_client.is_closed:
+            self._owned_client = httpx.AsyncClient(
+                limits=httpx.Limits(
+                    max_connections=_DEFAULT_MAX_CONNECTIONS,
+                    max_keepalive_connections=_DEFAULT_KEEPALIVE_CONNECTIONS,
+                ),
+            )
+        return self._owned_client
+
+    async def aclose(self) -> None:
+        """Close the owned httpx.AsyncClient without touching any injected client."""
+        client = self._owned_client
+        self._owned_client = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
+
+    async def __aenter__(self) -> ShieldGemmaCpuProvider:
+        """Enter async context manager."""
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Close owned HTTP client on context exit."""
+        del exc_type, exc, tb
+        await self.aclose()
 
     async def evaluate(self, prompt: str) -> GuardrailDecision:
         """Evaluate prompt across sliding windows and ingress principles."""
@@ -116,10 +171,84 @@ class ShieldGemmaCpuProvider(GuardrailProviderPort):
 
     async def health(self) -> BackendHealth:
         """Query ShieldGemma llama-server /health readiness and latency."""
-        if self._client is not None:
-            return await self._health_with_client(self._client)
-        async with httpx.AsyncClient(timeout=self._config.timeout_seconds) as client:
-            return await self._health_with_client(client)
+        return await self._health_with_client(self._get_client())
+
+    def _raise_queue_saturated(self, *, prompt_sha256: str) -> InferenceBackendError:
+        """Log queue saturation and build fail-closed InferenceBackendError."""
+        self._log.warning(
+            "shieldgemma_evaluation_queue_saturated",
+            provider=self.name,
+            queued_waiters=self._queued_waiters,
+            max_queued_evaluations=self._config.max_queued_evaluations,
+            prompt_sha256=prompt_sha256,
+        )
+        msg = (
+            "ShieldGemma evaluation queue saturated "
+            f"({self._queued_waiters}/{self._config.max_queued_evaluations} queued)"
+        )
+        return InferenceBackendError(
+            msg,
+            details={
+                "provider": self.name,
+                "violated_policy": "guardrail_backend_unavailable",
+                "reason": "guardrail_queue_saturated",
+            },
+        )
+
+    def _raise_queue_timeout(
+        self,
+        exc: Exception,
+        *,
+        prompt_sha256: str,
+    ) -> InferenceBackendError:
+        """Log TIMEOUT alert and build fail-closed InferenceBackendError on queue wait timeout."""
+        self._log.error(
+            "shieldgemma_queue_wait_timeout",
+            provider=self.name,
+            timeout_seconds=self._config.timeout_seconds,
+            queued_waiters=self._queued_waiters,
+            prompt_sha256=prompt_sha256,
+            alert_category=AlertCategory.TIMEOUT.value,
+            exception_type=type(exc).__name__,
+        )
+        msg = f"ShieldGemma evaluation queue wait timed out after {self._config.timeout_seconds}s"
+        return InferenceBackendError(
+            msg,
+            details={
+                "provider": self.name,
+                "violated_policy": "guardrail_backend_unavailable",
+                "reason": "guardrail_queue_timeout",
+            },
+        )
+
+    @asynccontextmanager
+    async def _acquire_eval_slot(self, *, prompt_sha256: str) -> AsyncGenerator[None]:
+        """Gate :8082 evaluations behind Semaphore(1), max_queued_evaluations, and timeout."""
+        fast_path = self._in_flight == 0 and self._queued_waiters == 0
+        if not fast_path:
+            if self._queued_waiters >= self._config.max_queued_evaluations:
+                raise self._raise_queue_saturated(prompt_sha256=prompt_sha256)
+            self._queued_waiters += 1
+
+        try:
+            if fast_path:
+                await self._eval_semaphore.acquire()
+            else:
+                try:
+                    async with asyncio.timeout(self._config.timeout_seconds):
+                        await self._eval_semaphore.acquire()
+                except TimeoutError as exc:
+                    raise self._raise_queue_timeout(exc, prompt_sha256=prompt_sha256) from exc
+            self._in_flight += 1
+        finally:
+            if not fast_path:
+                self._queued_waiters -= 1
+
+        try:
+            yield
+        finally:
+            self._in_flight -= 1
+            self._eval_semaphore.release()
 
     async def _run_with_client(
         self,
@@ -130,13 +259,15 @@ class ShieldGemmaCpuProvider(GuardrailProviderPort):
         direction: GuardrailDirection,
         prompt_builder: Callable[[str, SafetyPrinciple], str],
     ) -> GuardrailDecision:
-        if self._client is not None:
+        text_sha256 = fingerprint_prompt(subject_text)
+        async with self._acquire_eval_slot(prompt_sha256=text_sha256):
             return await self._evaluate_windows(
-                self._client, subject_text, windows, principles, direction, prompt_builder
-            )
-        async with httpx.AsyncClient(timeout=self._config.timeout_seconds) as client:
-            return await self._evaluate_windows(
-                client, subject_text, windows, principles, direction, prompt_builder
+                self._get_client(),
+                subject_text,
+                windows,
+                principles,
+                direction,
+                prompt_builder,
             )
 
     async def _evaluate_windows(  # noqa: PLR0913, PLR0917
@@ -211,7 +342,11 @@ class ShieldGemmaCpuProvider(GuardrailProviderPort):
         """Execute ShieldGemma /completion with recursive bisection on HTTP 400 ctx overflow."""
         payload = build_completion_payload(prompt_builder(chunk_text, principle))
         try:
-            response = await client.post(f"{self.base_url}/completion", json=payload)
+            response = await client.post(
+                f"{self.base_url}/completion",
+                json=payload,
+                timeout=self._config.timeout_seconds,
+            )
             response.raise_for_status()
         except httpx.TimeoutException as exc:
             raise raise_timeout_error(
@@ -305,7 +440,10 @@ class ShieldGemmaCpuProvider(GuardrailProviderPort):
         """Execute GET /health and map HTTP/transport outcomes to BackendHealth."""
         started = time.perf_counter()
         try:
-            response = await client.get(f"{self.base_url}/health")
+            response = await client.get(
+                f"{self.base_url}/health",
+                timeout=self._config.timeout_seconds,
+            )
         except httpx.TimeoutException as exc:
             elapsed_ms = (time.perf_counter() - started) * _MS_PER_SECOND
             return BackendHealth(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -277,3 +278,175 @@ async def test_passthrough_regex_and_server_args() -> None:
         GuardrailVerdict.BLOCK,
         GuardrailDirection.EGRESS,
     )
+
+
+async def test_shieldgemma_persistent_client_reuse_reconfigure_and_aclose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ShieldGemmaCpuProvider reuses one owned client across reconfigure() and closes cleanly."""
+    seen_timeouts: list[object] = []
+    created_clients: list[httpx.AsyncClient] = []
+    real_async_client = httpx.AsyncClient
+
+    def _track_client(*, limits: httpx.Limits | None = None) -> httpx.AsyncClient:
+        inst = real_async_client(limits=limits) if limits is not None else real_async_client()
+        created_clients.append(inst)
+        return inst
+
+    def _capture(request: httpx.Request) -> httpx.Response:
+        seen_timeouts.append(request.extensions.get("timeout"))
+        return httpx.Response(
+            HTTP_OK,
+            json={
+                "content": "No",
+                "completion_probabilities": [
+                    {"probs": [{"tok_str": "No", "prob": 0.95}, {"tok_str": "Yes", "prob": 0.05}]}
+                ],
+            },
+        )
+
+    monkeypatch.setattr("lai.guardrails.shieldgemma.httpx.AsyncClient", _track_client)
+    cfg = GuardrailConfig(host="127.0.0.1", port=18091, timeout_seconds=2.5)
+    principle = SafetyPrinciple(name="P", description="Desc")
+    provider = ShieldGemmaCpuProvider(cfg, principles=(principle,))
+    assert created_clients == []
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post("http://127.0.0.1:18091/completion").mock(side_effect=_capture)
+        mock.get("http://127.0.0.1:18091/health").mock(
+            return_value=httpx.Response(HTTP_OK, json={"status": "ok", "slots_idle": 1})
+        )
+        assert (await provider.evaluate("first")).verdict is GuardrailVerdict.ALLOW
+        assert len(created_clients) == 1
+        assert not created_clients[0].is_closed
+
+        provider.reconfigure(cfg.model_copy(update={"timeout_seconds": 7.5}))
+        assert (await provider.evaluate("second")).verdict is GuardrailVerdict.ALLOW
+        assert (await provider.health()).healthy is True
+        assert len(created_clients) == 1
+
+    assert len(seen_timeouts) == 2
+    assert seen_timeouts[0] != seen_timeouts[1]
+
+    await provider.aclose()
+    assert created_clients[0].is_closed
+    # Calling aclose() again is idempotent
+    await provider.aclose()
+
+    # Injected external client is never owned or closed by provider.aclose()
+    async with real_async_client() as shared_client:
+        injected = ShieldGemmaCpuProvider(cfg, principles=(principle,), client=shared_client)
+        await injected.aclose()
+        assert not shared_client.is_closed
+        assert len(created_clients) == 1
+
+
+async def test_shieldgemma_bounded_queue_serialization_and_saturation(
+    tmp_path: Path,
+) -> None:
+    """Bounded :8082 queue enforces Semaphore(1) and fails closed on max_queued_evaluations."""
+    active_calls = 0
+    max_active_calls = 0
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    call_index = 0
+
+    async def _slow_transport(request: httpx.Request) -> httpx.Response:
+        nonlocal active_calls, max_active_calls, call_index
+        del request
+        call_index += 1
+        current = call_index
+        active_calls += 1
+        max_active_calls = max(max_active_calls, active_calls)
+        try:
+            if current == 1:
+                first_entered.set()
+                await release_first.wait()
+            return httpx.Response(HTTP_OK, json={"content": "No"})
+        finally:
+            active_calls -= 1
+
+    principle = SafetyPrinciple(name="P", description="Desc")
+    cfg = GuardrailConfig(
+        host="127.0.0.1",
+        port=18092,
+        timeout_seconds=1.0,
+        max_queued_evaluations=1,
+        allow_cache_max_entries=0,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_slow_transport)) as client:
+        provider = ShieldGemmaCpuProvider(cfg, principles=(principle,), client=client)
+        async with CompositeGuardrailPipeline(
+            cfg, providers=[provider], log_dir=tmp_path / "sat"
+        ) as pipeline:
+            t1 = asyncio.create_task(pipeline.check_prompt("req-1"))
+            await first_entered.wait()
+
+            # R2 enters the 1-slot wait queue (waiters: 0 -> 1)
+            t2 = asyncio.create_task(pipeline.check_prompt("req-2"))
+            await asyncio.sleep(0.02)
+
+            # R3 hits exact boundary (waiters == max_queued_evaluations == 1) -> fails closed
+            r3 = await pipeline.check_prompt("req-3")
+            assert (r3.verdict, r3.violated_policy) == (
+                GuardrailVerdict.BLOCK,
+                "guardrail_backend_unavailable",
+            )
+
+            release_first.set()
+            r1, r2 = await asyncio.gather(t1, t2)
+            assert (r1.verdict, r2.verdict) == (GuardrailVerdict.ALLOW, GuardrailVerdict.ALLOW)
+            assert max_active_calls == 1
+
+
+async def test_shieldgemma_bounded_queue_wait_timeout_fails_closed(tmp_path: Path) -> None:
+    """Queue wait timeout emits TIMEOUT alert and fails closed with backend unavailable."""
+    timeout_entered = asyncio.Event()
+    release_timeout = asyncio.Event()
+
+    async def _blocking_transport(request: httpx.Request) -> httpx.Response:
+        del request
+        timeout_entered.set()
+        await release_timeout.wait()
+        return httpx.Response(HTTP_OK, json={"content": "No"})
+
+    principle = SafetyPrinciple(name="P", description="Desc")
+    manager = AlertManager(cooldown_seconds=0.0, log_dir=tmp_path / "alerts")
+    configure_observability(
+        LoggingConfig(log_dir=tmp_path / "alerts", enable_file_logs=True), manager
+    )
+    try:
+        cfg_short = GuardrailConfig(
+            host="127.0.0.1",
+            port=18093,
+            timeout_seconds=0.05,
+            max_queued_evaluations=2,
+            allow_cache_max_entries=0,
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_blocking_transport)) as client:
+            provider = ShieldGemmaCpuProvider(cfg_short, principles=(principle,), client=client)
+            async with CompositeGuardrailPipeline(
+                cfg_short, providers=[provider], log_dir=tmp_path / "to"
+            ) as pipeline:
+                holder = asyncio.create_task(pipeline.check_prompt("holder"))
+                await timeout_entered.wait()
+                timed_out = await pipeline.check_prompt("waiter-timeout")
+                assert (timed_out.verdict, timed_out.violated_policy) == (
+                    GuardrailVerdict.BLOCK,
+                    "guardrail_backend_unavailable",
+                )
+                release_timeout.set()
+                holder_res = await holder
+                assert holder_res.verdict is GuardrailVerdict.ALLOW
+        await manager.flush()
+    finally:
+        manager.close()
+        root = logging.getLogger()
+        for handler in list(root.handlers):
+            handler.flush()
+            handler.close()
+        root.handlers.clear()
+
+    timeout_alerts = [e for e in manager.recent_alerts() if e.category is AlertCategory.TIMEOUT]
+    assert len(timeout_alerts) == 1
+    assert timeout_alerts[0].component == "guardrails"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from lai.domain.guardrails import (
     validate_guardrail_runtime_update,
 )
 from lai.domain.observability import AlertCategory
+from lai.guardrails._cache import AllowVerdictLruCache, compute_policy_fingerprint
 from lai.guardrails._context import (
     PromptCheckContext,
     record_audit_and_log,
@@ -38,6 +40,17 @@ if TYPE_CHECKING:
 
 _DEFAULT_AUDIT_RETENTION_DAYS = 30
 _BACKEND_ERRORS = (InferenceBackendError, httpx.HTTPError, TimeoutError, ValueError)
+
+
+def _describe_providers(providers: Sequence[GuardrailProviderPort]) -> tuple[str, ...]:
+    """Build deterministic policy descriptors for configured guardrail providers."""
+    descriptors: list[str] = []
+    for provider in providers:
+        descriptors.append(f"provider:{provider.name}")
+        if isinstance(provider, ShieldGemmaCpuProvider):
+            descriptors.extend(f"in:{p.name}:{p.description}" for p in provider.principles)
+            descriptors.extend(f"out:{p.name}:{p.description}" for p in provider.output_principles)
+    return tuple(descriptors)
 
 
 class CompositeGuardrailPipeline(GuardrailPipelinePort):
@@ -80,6 +93,11 @@ class CompositeGuardrailPipeline(GuardrailPipelinePort):
             )
             self._owns_audit_logger = True
         self._log = get_component_logger("guardrails")
+        self._allow_cache = AllowVerdictLruCache(max_entries=self._config.allow_cache_max_entries)
+        self._policy_fingerprint = compute_policy_fingerprint(
+            self._config,
+            policies=_describe_providers(self._providers),
+        )
 
     @property
     def providers(self) -> tuple[GuardrailProviderPort, ...]:
@@ -94,6 +112,11 @@ class CompositeGuardrailPipeline(GuardrailPipelinePort):
     def register_provider(self, provider: GuardrailProviderPort) -> None:
         """Append a guardrail provider to the sequential evaluation chain."""
         self._providers.append(provider)
+        self._allow_cache.clear()
+        self._policy_fingerprint = compute_policy_fingerprint(
+            self._config,
+            policies=_describe_providers(self._providers),
+        )
 
     def reconfigure(
         self,
@@ -116,16 +139,33 @@ class CompositeGuardrailPipeline(GuardrailPipelinePort):
         self._config = config
         if providers is not None:
             self._providers = list(providers)
-            return
-        for provider in self._providers:
-            reconfigure_fn = getattr(provider, "reconfigure", None)
-            if callable(reconfigure_fn):
-                reconfigure_fn(config)
+        else:
+            for provider in self._providers:
+                reconfigure_fn = getattr(provider, "reconfigure", None)
+                if callable(reconfigure_fn):
+                    reconfigure_fn(config)
+        self._allow_cache.reconfigure(max_entries=config.allow_cache_max_entries)
+        self._policy_fingerprint = compute_policy_fingerprint(
+            self._config,
+            policies=_describe_providers(self._providers),
+        )
 
     def close(self) -> None:
         """Close the owned rotating PromptAuditLogger if created by this pipeline."""
         if self._owns_audit_logger:
             self._audit_logger.close()
+
+    async def aclose(self) -> None:
+        """Close provider async clients (when supported) and the owned rotating audit logger."""
+        try:
+            for provider in self._providers:
+                aclose_fn = getattr(provider, "aclose", None)
+                if callable(aclose_fn):
+                    result = aclose_fn()
+                    if inspect.isawaitable(result):
+                        await result
+        finally:
+            self.close()
 
     def __enter__(self) -> CompositeGuardrailPipeline:
         """Enter context manager."""
@@ -141,6 +181,20 @@ class CompositeGuardrailPipeline(GuardrailPipelinePort):
         del exc_type, exc, tb
         self.close()
 
+    async def __aenter__(self) -> CompositeGuardrailPipeline:
+        """Enter async context manager."""
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Close async provider clients and owned audit logger resources on exit."""
+        del exc_type, exc, tb
+        await self.aclose()
+
     async def check_prompt(  # noqa: PLR0913
         self,
         prompt: str,
@@ -153,7 +207,6 @@ class CompositeGuardrailPipeline(GuardrailPipelinePort):
         tenant_id: str | None = None,
     ) -> GuardrailDecision:
         """Evaluate a prompt or tool output, write audit/analytics, and enforce policy."""
-        del tenant_id
         ctx = PromptCheckContext.build(
             prompt,
             max_chars=self._config.max_logged_prompt_chars,
@@ -162,9 +215,11 @@ class CompositeGuardrailPipeline(GuardrailPipelinePort):
             session_id=session_id,
             project_id=project_id,
             principal_id=principal_id,
+            tenant_id=tenant_id,
         )
         decision, fail_closed = await self._evaluate_chain(
             ctx,
+            cache_text=prompt,
             passthrough_eval=lambda p: p.evaluate(prompt),
             provider_eval=lambda p: p.evaluate(prompt),
             enabled=self._config.enabled,
@@ -202,7 +257,6 @@ class CompositeGuardrailPipeline(GuardrailPipelinePort):
         tenant_id: str | None = None,
     ) -> GuardrailDecision:
         """Evaluate a model response according to output_mode (BUFFERED, AUDIT_ONLY, or OFF)."""
-        del tenant_id
         ctx = PromptCheckContext.build(
             response,
             max_chars=self._config.max_logged_prompt_chars,
@@ -211,12 +265,15 @@ class CompositeGuardrailPipeline(GuardrailPipelinePort):
             session_id=session_id,
             project_id=project_id,
             principal_id=principal_id,
+            tenant_id=tenant_id,
         )
         egress_active = (
             self._config.enabled and self._config.output_mode is not GuardrailOutputMode.OFF
         )
         decision, fail_closed = await self._evaluate_chain(
             ctx,
+            cache_text=response,
+            context_prompt=prompt,
             passthrough_eval=lambda p: p.evaluate_response(prompt, response),
             provider_eval=lambda p: p.evaluate_response(prompt, response),
             enabled=egress_active,
@@ -243,15 +300,17 @@ class CompositeGuardrailPipeline(GuardrailPipelinePort):
             )
         return decision
 
-    async def _evaluate_chain(
+    async def _evaluate_chain(  # noqa: PLR0913
         self,
         ctx: PromptCheckContext,
         *,
+        cache_text: str,
+        context_prompt: str | None = None,
         passthrough_eval: Callable[[AllowAllGuardrailProvider], Awaitable[GuardrailDecision]],
         provider_eval: Callable[[GuardrailProviderPort], Awaitable[GuardrailDecision]],
         enabled: bool,
     ) -> tuple[GuardrailDecision, bool]:
-        """Run enabled providers sequentially with fail-open/closed error handling."""
+        """Consult ALLOW-only LRU cache or run enabled providers sequentially."""
         if not enabled:
             passthrough = AllowAllGuardrailProvider(
                 max_logged_prompt_chars=self._config.max_logged_prompt_chars,
@@ -261,8 +320,39 @@ class CompositeGuardrailPipeline(GuardrailPipelinePort):
         if not self._providers:
             return self._handle_unconfigured(ctx)
 
+        cached = self._allow_cache.get(
+            cache_text,
+            ctx.direction,
+            self._policy_fingerprint,
+            context_prompt=context_prompt,
+        )
+        if cached is not None:
+            return ctx.normalize(cached), False
+
+        decision, fail_closed, cacheable = await self._run_providers(
+            ctx,
+            provider_eval=provider_eval,
+        )
+        if cacheable:
+            self._allow_cache.put(
+                cache_text,
+                ctx.direction,
+                self._policy_fingerprint,
+                decision,
+                context_prompt=context_prompt,
+            )
+        return decision, fail_closed
+
+    async def _run_providers(
+        self,
+        ctx: PromptCheckContext,
+        *,
+        provider_eval: Callable[[GuardrailProviderPort], Awaitable[GuardrailDecision]],
+    ) -> tuple[GuardrailDecision, bool, bool]:
+        """Run providers sequentially and report (decision, fail_closed, cacheable_allow)."""
         last_allow: GuardrailDecision | None = None
         fail_open_note: str | None = None
+        had_provider_error = False
         last_provider_name = self._providers[0].name
 
         for provider in self._providers:
@@ -279,7 +369,8 @@ class CompositeGuardrailPipeline(GuardrailPipelinePort):
                         reason=f"Guardrail backend failed with fail_open=False: {exc}",
                         error=exc,
                     )
-                    return decision, True
+                    return decision, True, False
+                had_provider_error = True
                 fail_open_note = f"fail_open ({provider.name}): {exc}"
                 self._log.warning(
                     "guardrail_provider_failed_open",
@@ -291,16 +382,20 @@ class CompositeGuardrailPipeline(GuardrailPipelinePort):
 
             normalized = ctx.normalize(raw)
             if normalized.verdict is GuardrailVerdict.BLOCK:
-                return normalized, False
+                return normalized, False, False
             last_allow = normalized
 
         if last_allow is not None:
-            return last_allow, False
-        return ctx.make_decision(
-            verdict=GuardrailVerdict.ALLOW,
-            provider=last_provider_name,
-            reason=fail_open_note or "fail_open_fallback",
-        ), False
+            return last_allow, False, not had_provider_error
+        return (
+            ctx.make_decision(
+                verdict=GuardrailVerdict.ALLOW,
+                provider=last_provider_name,
+                reason=fail_open_note or "fail_open_fallback",
+            ),
+            False,
+            False,
+        )
 
     def _handle_unconfigured(self, ctx: PromptCheckContext) -> tuple[GuardrailDecision, bool]:
         """Handle enabled=True with zero registered providers according to fail_open."""

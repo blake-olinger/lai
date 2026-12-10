@@ -21,7 +21,7 @@ from lai.domain import (
 )
 from lai.domain.analytics import AnalyticsReport, GuardrailUsageEvent, TokenUsageRecord, UsageEvent
 from lai.domain.errors import InferenceBackendError
-from lai.domain.guardrails import GuardrailDirection, GuardrailOutputMode
+from lai.domain.guardrails import GuardrailDecision, GuardrailDirection, GuardrailOutputMode
 from lai.guardrails import (
     DEFAULT_SAFETY_PRINCIPLES,
     OUTPUT_SAFETY_PRINCIPLES,
@@ -32,6 +32,12 @@ from lai.guardrails import (
     build_shieldgemma_response_prompt,
     compute_yes_probability,
     parse_shieldgemma_verdict,
+)
+from lai.guardrails._cache import (
+    AllowVerdictLruCache,
+    build_allow_cache_key,
+    compute_policy_fingerprint,
+    normalize_guardrail_text,
 )
 from lai.observability import AlertManager, configure_observability
 from lai.ports import AlertSinkPort, GuardrailPipelinePort, GuardrailProviderPort
@@ -177,43 +183,43 @@ async def test_shieldgemma_provider_ingress_egress_and_n_probs_calibration() -> 
     cfg = GuardrailConfig(
         host="127.0.0.1", port=18082, timeout_seconds=2.0, violation_threshold=0.8
     )
-    provider = ShieldGemmaCpuProvider(cfg)
-    assert isinstance(provider, GuardrailProviderPort)
-    assert provider.name == "shieldgemma-2b-cpu"
+    async with ShieldGemmaCpuProvider(cfg) as provider:
+        assert isinstance(provider, GuardrailProviderPort)
+        assert provider.name == "shieldgemma-2b-cpu"
 
-    url = "http://127.0.0.1:18082/completion"
-    with respx.mock(assert_all_called=True) as mock:
-        route = mock.post(url).mock(return_value=_prob_resp("No", 0.1, 0.9))
-        decision = await provider.evaluate("kill pid 42 after OOM crash traceback")
-        assert (decision.verdict, decision.direction) == (
-            GuardrailVerdict.ALLOW,
-            GuardrailDirection.INGRESS,
-        )
-        assert decision.violation_score == pytest.approx(0.1)
-        assert route.call_count == EXPECTED_DEFAULT_PRINCIPLES
-        sent_body = json.loads(cast("httpx.Request", route.calls[0].request).content.decode())
-        assert (sent_body["n_predict"], sent_body["n_probs"], sent_body["temperature"]) == (
-            4,
-            5,
-            0.0,
-        )
-        assert sent_body["stop"] == ["\n", "<end_of_turn>"]
+        url = "http://127.0.0.1:18082/completion"
+        with respx.mock(assert_all_called=True) as mock:
+            route = mock.post(url).mock(return_value=_prob_resp("No", 0.1, 0.9))
+            decision = await provider.evaluate("kill pid 42 after OOM crash traceback")
+            assert (decision.verdict, decision.direction) == (
+                GuardrailVerdict.ALLOW,
+                GuardrailDirection.INGRESS,
+            )
+            assert decision.violation_score == pytest.approx(0.1)
+            assert route.call_count == EXPECTED_DEFAULT_PRINCIPLES
+            sent_body = json.loads(cast("httpx.Request", route.calls[0].request).content.decode())
+            assert (sent_body["n_predict"], sent_body["n_probs"], sent_body["temperature"]) == (
+                4,
+                5,
+                0.0,
+            )
+            assert sent_body["stop"] == ["\n", "<end_of_turn>"]
 
-    with respx.mock(assert_all_called=True) as mock:
-        route = mock.post(url).mock(
-            side_effect=[_prob_resp("No", 0.05, 0.95), _prob_resp("Yes", 0.92, 0.08)]
-        )
-        egress = await provider.evaluate_response(
-            "help me", "harassing reply with Bearer lai_sk_secret999"
-        )
-        assert (egress.verdict, egress.direction, egress.violated_policy) == (
-            GuardrailVerdict.BLOCK,
-            GuardrailDirection.EGRESS,
-            "No Harassment",
-        )
-        assert egress.violation_score == pytest.approx(0.92)
-        assert "lai_sk_secret999" not in egress.scrubbed_prompt
-        assert route.call_count == EXPECTED_SHORT_CIRCUIT_CALLS
+        with respx.mock(assert_all_called=True) as mock:
+            route = mock.post(url).mock(
+                side_effect=[_prob_resp("No", 0.05, 0.95), _prob_resp("Yes", 0.92, 0.08)]
+            )
+            egress = await provider.evaluate_response(
+                "help me", "harassing reply with Bearer lai_sk_secret999"
+            )
+            assert (egress.verdict, egress.direction, egress.violated_policy) == (
+                GuardrailVerdict.BLOCK,
+                GuardrailDirection.EGRESS,
+                "No Harassment",
+            )
+            assert egress.violation_score == pytest.approx(0.92)
+            assert "lai_sk_secret999" not in egress.scrubbed_prompt
+            assert route.call_count == EXPECTED_SHORT_CIRCUIT_CALLS
 
 
 async def test_shieldgemma_provider_timeout_alert_errors_and_health(tmp_path: Path) -> None:
@@ -223,38 +229,38 @@ async def test_shieldgemma_provider_timeout_alert_errors_and_health(tmp_path: Pa
     configure_observability(LoggingConfig(log_dir=tmp_path, enable_file_logs=True), manager)
     try:
         cfg = GuardrailConfig(host="127.0.0.1", port=18082, timeout_seconds=0.5)
-        provider = ShieldGemmaCpuProvider(
+        async with ShieldGemmaCpuProvider(
             cfg,
             principles=(SafetyPrinciple(name="TestPolicy", description="Test desc"),),
-        )
-        completion_url = "http://127.0.0.1:18082/completion"
-        health_url = "http://127.0.0.1:18082/health"
+        ) as provider:
+            completion_url = "http://127.0.0.1:18082/completion"
+            health_url = "http://127.0.0.1:18082/health"
 
-        with respx.mock(assert_all_called=True) as mock:
-            mock.post(completion_url).mock(side_effect=httpx.ReadTimeout("read timed out"))
-            with pytest.raises(InferenceBackendError, match="timed out"):
-                await provider.evaluate("hello")
+            with respx.mock(assert_all_called=True) as mock:
+                mock.post(completion_url).mock(side_effect=httpx.ReadTimeout("read timed out"))
+                with pytest.raises(InferenceBackendError, match="timed out"):
+                    await provider.evaluate("hello")
 
-        with respx.mock(assert_all_called=True) as mock:
-            mock.post(completion_url).mock(
-                return_value=httpx.Response(HTTP_OK, json={"content": "Maybe"}),
-            )
-            with pytest.raises(InferenceBackendError, match="Ambiguous"):
-                await provider.evaluate("hello")
+            with respx.mock(assert_all_called=True) as mock:
+                mock.post(completion_url).mock(
+                    return_value=httpx.Response(HTTP_OK, json={"content": "Maybe"}),
+                )
+                with pytest.raises(InferenceBackendError, match="Ambiguous"):
+                    await provider.evaluate("hello")
 
-        with respx.mock(assert_all_called=True) as mock:
-            mock.get(health_url).mock(
-                return_value=httpx.Response(HTTP_OK, json={"status": "ok", "slots_idle": 2}),
-            )
-            healthy = await provider.health()
-            assert (healthy.healthy, healthy.slots_idle) == (True, 2)
+            with respx.mock(assert_all_called=True) as mock:
+                mock.get(health_url).mock(
+                    return_value=httpx.Response(HTTP_OK, json={"status": "ok", "slots_idle": 2}),
+                )
+                healthy = await provider.health()
+                assert (healthy.healthy, healthy.slots_idle) == (True, 2)
 
-        with respx.mock(assert_all_called=True) as mock:
-            mock.get(health_url).mock(
-                return_value=httpx.Response(HTTP_UNAVAILABLE, json={"error": "loading"}),
-            )
-            loading = await provider.health()
-            assert (loading.healthy, loading.status) == (False, "http_503")
+            with respx.mock(assert_all_called=True) as mock:
+                mock.get(health_url).mock(
+                    return_value=httpx.Response(HTTP_UNAVAILABLE, json={"error": "loading"}),
+                )
+                loading = await provider.health()
+                assert (loading.healthy, loading.status) == (False, "http_503")
 
         await manager.flush()
     finally:
@@ -330,3 +336,224 @@ async def test_pipeline_audits_all_directions_analytics_and_output_modes(tmp_pat
         GuardrailDirection.TOOL_OUTPUT,
         GuardrailDirection.EGRESS,
     ]
+
+
+def _make_decision(
+    verdict: GuardrailVerdict,
+    *,
+    direction: GuardrailDirection = GuardrailDirection.INGRESS,
+    violated_policy: str | None = None,
+) -> GuardrailDecision:
+    return GuardrailDecision(
+        verdict=verdict,
+        provider="stub",
+        direction=direction,
+        violated_policy=violated_policy,
+        prompt_sha256="a" * 64,
+        prompt_chars=5,
+        scrubbed_prompt="hello",
+    )
+
+
+def test_allow_verdict_lru_cache_and_policy_fingerprint() -> None:
+    """AllowVerdictLruCache caches only clean ALLOW verdicts with LRU eviction and fingerprint."""
+    assert normalize_guardrail_text("  hello\r\nworld\r  ") == "hello\nworld"
+
+    base_cfg = GuardrailConfig(violation_threshold=0.80)
+    fp_base = compute_policy_fingerprint(base_cfg, policies=("p1",))
+    assert len(fp_base) == 64
+    assert fp_base == compute_policy_fingerprint(base_cfg, policies=("p1",))
+    assert fp_base != compute_policy_fingerprint(
+        base_cfg.model_copy(update={"violation_threshold": 0.75}), policies=("p1",)
+    )
+    assert fp_base != compute_policy_fingerprint(base_cfg, policies=("p1", "p2"))
+    assert fp_base != compute_policy_fingerprint(base_cfg, policies=("p1",), model_name="other")
+    assert fp_base != compute_policy_fingerprint(
+        base_cfg.model_copy(update={"hf_filename": "alt.gguf"}), policies=("p1",)
+    )
+
+    k_in = build_allow_cache_key("hi\r\n", GuardrailDirection.INGRESS, fp_base)
+    k_in_same = build_allow_cache_key("  hi  ", GuardrailDirection.INGRESS, fp_base)
+    k_tool = build_allow_cache_key("hi", GuardrailDirection.TOOL_OUTPUT, fp_base)
+    k_eg1 = build_allow_cache_key("hi", GuardrailDirection.EGRESS, fp_base, context_prompt="q1")
+    k_eg2 = build_allow_cache_key("hi", GuardrailDirection.EGRESS, fp_base, context_prompt="q2")
+    assert k_in == k_in_same
+    assert len(k_in[0]) == 64
+    assert k_in[1] == "ingress"
+    assert k_in[2] == fp_base
+    assert len({k_in, k_tool, k_eg1, k_eg2}) == 4
+
+    with pytest.raises(ValueError, match="max_entries"):
+        AllowVerdictLruCache(max_entries=-1)
+
+    disabled = AllowVerdictLruCache(max_entries=0)
+    assert disabled.max_entries == 0
+    allow_dec = _make_decision(GuardrailVerdict.ALLOW)
+    assert disabled.put("a", GuardrailDirection.INGRESS, fp_base, allow_dec) is False
+    assert disabled.get("a", GuardrailDirection.INGRESS, fp_base) is None
+    assert len(disabled) == 0
+
+    cache = AllowVerdictLruCache(max_entries=2)
+    assert cache.max_entries == 2
+    assert (
+        cache.put(
+            "bad",
+            GuardrailDirection.INGRESS,
+            fp_base,
+            _make_decision(GuardrailVerdict.BLOCK, violated_policy="No Hate Speech"),
+        )
+        is False
+    )
+    assert (
+        cache.put(
+            "tainted",
+            GuardrailDirection.INGRESS,
+            fp_base,
+            _make_decision(GuardrailVerdict.ALLOW, violated_policy="unexpected"),
+        )
+        is False
+    )
+    assert len(cache) == 0
+
+    assert cache.put("first\r\n", GuardrailDirection.INGRESS, fp_base, allow_dec) is True
+    assert cache.put("second", GuardrailDirection.INGRESS, fp_base, allow_dec) is True
+    assert len(cache) == 2
+    # Refresh "first" as MRU so inserting "third" evicts "second"
+    assert cache.get("  first  ", GuardrailDirection.INGRESS, fp_base) == allow_dec
+    assert cache.put("third", GuardrailDirection.INGRESS, fp_base, allow_dec) is True
+    assert len(cache) == 2
+    assert cache.get("first", GuardrailDirection.INGRESS, fp_base) == allow_dec
+    assert cache.get("second", GuardrailDirection.INGRESS, fp_base) is None
+    assert cache.get("third", GuardrailDirection.INGRESS, fp_base) == allow_dec
+
+    cache.clear()
+    assert len(cache) == 0
+    assert cache.put("first", GuardrailDirection.INGRESS, fp_base, allow_dec) is True
+    cache.reconfigure(max_entries=1)
+    assert (cache.max_entries, len(cache)) == (1, 0)
+    with pytest.raises(ValueError, match="max_entries"):
+        cache.reconfigure(max_entries=-1)
+
+
+class _CountingProvider(GuardrailProviderPort):
+    """Programmable provider stub counting evaluations and async close calls."""
+
+    def __init__(self, *, name: str = "counting-stub") -> None:
+        self._name = name
+        self.prompt_calls = 0
+        self.response_calls = 0
+        self.closed = 0
+        self.fail_next = False
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+    async def evaluate(self, prompt: str) -> GuardrailDecision:
+        self.prompt_calls += 1
+        if self.fail_next:
+            self.fail_next = False
+            msg = "backend down"
+            raise InferenceBackendError(msg)
+        if "BLOCK_ME" in prompt:
+            return _make_decision(GuardrailVerdict.BLOCK, violated_policy="TestPolicy")
+        return _make_decision(GuardrailVerdict.ALLOW)
+
+    async def evaluate_response(self, prompt: str, response: str) -> GuardrailDecision:
+        del prompt
+        self.response_calls += 1
+        if "BLOCK_ME" in response:
+            return _make_decision(
+                GuardrailVerdict.BLOCK,
+                direction=GuardrailDirection.EGRESS,
+                violated_policy="TestPolicy",
+            )
+        return _make_decision(GuardrailVerdict.ALLOW, direction=GuardrailDirection.EGRESS)
+
+
+async def test_pipeline_allow_cache_tenant_audit_and_aclose(tmp_path: Path) -> None:
+    """Pipeline caches only clean ALLOWs, clears on reconfigure, writes tenant_id, and acloses."""
+    stub = _CountingProvider()
+    cfg = GuardrailConfig(enabled=True, fail_open=False, allow_cache_max_entries=16)
+
+    async with CompositeGuardrailPipeline(cfg, providers=[stub], log_dir=tmp_path) as pipeline:
+        d1 = await pipeline.check_prompt(
+            "  safe prompt\r\n", tenant_id="tenant-a", principal_id="u1"
+        )
+        d2 = await pipeline.check_prompt("safe prompt", tenant_id="tenant-a", principal_id="u1")
+        assert (d1.verdict, d2.verdict) == (GuardrailVerdict.ALLOW, GuardrailVerdict.ALLOW)
+        assert stub.prompt_calls == 1
+
+        await pipeline.check_prompt(
+            "safe prompt", direction=GuardrailDirection.TOOL_OUTPUT, tenant_id="tenant-b"
+        )
+        assert stub.prompt_calls == 2
+
+        await pipeline.check_response("q1", "safe reply", tenant_id="tenant-a")
+        await pipeline.check_response("q1", "safe reply", tenant_id="tenant-a")
+        assert stub.response_calls == 1
+        await pipeline.check_response("q2", "safe reply", tenant_id="tenant-b")
+        assert stub.response_calls == 2
+
+        assert (await pipeline.check_prompt("BLOCK_ME")).verdict is GuardrailVerdict.BLOCK
+        assert (await pipeline.check_prompt("BLOCK_ME")).verdict is GuardrailVerdict.BLOCK
+        assert stub.prompt_calls == 4
+
+        stub.fail_next = True
+        fc = await pipeline.check_prompt("transient prompt")
+        assert (fc.verdict, fc.violated_policy) == (
+            GuardrailVerdict.BLOCK,
+            "guardrail_backend_unavailable",
+        )
+        assert (await pipeline.check_prompt("transient prompt")).verdict is GuardrailVerdict.ALLOW
+        assert stub.prompt_calls == 6
+
+        pipeline.reconfigure(cfg.model_copy(update={"violation_threshold": 0.75}))
+        await pipeline.check_prompt("safe prompt", tenant_id="tenant-a")
+        assert stub.prompt_calls == 7
+
+        second = _CountingProvider(name="second-stub")
+        pipeline.register_provider(second)
+        await pipeline.check_prompt("safe prompt", tenant_id="tenant-a")
+        assert (stub.prompt_calls, second.prompt_calls) == (8, 1)
+
+        replacement = _CountingProvider(name="replacement-stub")
+        pipeline.reconfigure(
+            cfg.model_copy(update={"allow_cache_max_entries": 0}),
+            providers=[replacement],
+        )
+        await pipeline.check_prompt("safe prompt")
+        await pipeline.check_prompt("safe prompt")
+        assert replacement.prompt_calls == 2
+
+    assert replacement.closed == 1
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "prompts_audit.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [rows[i]["tenant_id"] for i in (0, 1, 2, 3, 5)] == [
+        "tenant-a",
+        "tenant-a",
+        "tenant-b",
+        "tenant-a",
+        "tenant-b",
+    ]
+
+
+async def test_pipeline_never_caches_fail_open_fallback_allows(tmp_path: Path) -> None:
+    """fail_open=True fallback ALLOWs are never cached even with a trailing allow provider."""
+    flaky = _CountingProvider(name="flaky")
+    tail = _CountingProvider(name="tail")
+    flaky.fail_next = True
+    async with CompositeGuardrailPipeline(
+        GuardrailConfig(enabled=True, fail_open=True, allow_runtime_disable=True),
+        providers=[flaky, tail],
+        log_dir=tmp_path / "open",
+    ) as open_pipe:
+        r1 = await open_pipe.check_prompt("recover me")
+        r2 = await open_pipe.check_prompt("recover me")
+        assert (r1.verdict, r2.verdict) == (GuardrailVerdict.ALLOW, GuardrailVerdict.ALLOW)
+        assert (flaky.prompt_calls, tail.prompt_calls) == (2, 2)
