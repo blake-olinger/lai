@@ -18,6 +18,7 @@ from lai.domain.tenancy import EdgeMode
 
 _POSIX_DIR_MODE = 0o700
 _POSIX_FILE_MODE = 0o600
+_LOOPBACK_EDGE_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
 def _optional_path(mapping: dict[str, object], key: str) -> Path | None:
@@ -98,37 +99,43 @@ def _build_initial_config_payload(
     bin_dir: Path,
 ) -> dict[str, object]:
     """Build default configuration dictionary serialized to config.yaml."""
-    return {
+    payload: dict[str, object] = {
         "host": host,
         "port": port,
-        "edge_mode": EdgeMode.LOOPBACK_ONLY.value,
-        "llama_host": "127.0.0.1",
-        "llama_port": 8081,
-        "data_dir": str(data_dir),
-        "models_dir": str(models_dir),
-        "bin_dir": str(bin_dir),
-        "default_model_profile": DEFAULT_MODEL_PROFILE_NAME,
-        "auth_providers": ["api_key"],
-        "model_integrity": {
-            "strict_allowlist": True,
-            "verify_sha256_on_startup": True,
-        },
-        "guardrails": {
-            "enabled": True,
-            "block_mode": "refusal_message",
-            "output_mode": "buffered",
-            "allow_runtime_disable": False,
-            "max_violation_threshold": 0.95,
-            "host": "127.0.0.1",
-            "port": 8082,
-        },
-        "logging": {
-            "log_dir": str(data_dir / "logs"),
-            "level": "INFO",
-            "retention_days": 14,
-            "error_retention_days": 30,
-        },
     }
+    if host.strip().lower() in _LOOPBACK_EDGE_HOSTS:
+        payload["edge_mode"] = EdgeMode.LOOPBACK_ONLY.value
+    payload.update(
+        {
+            "llama_host": "127.0.0.1",
+            "llama_port": 8081,
+            "data_dir": str(data_dir),
+            "models_dir": str(models_dir),
+            "bin_dir": str(bin_dir),
+            "default_model_profile": DEFAULT_MODEL_PROFILE_NAME,
+            "auth_providers": ["api_key"],
+            "model_integrity": {
+                "strict_allowlist": True,
+                "verify_sha256_on_startup": True,
+            },
+            "guardrails": {
+                "enabled": True,
+                "block_mode": "refusal_message",
+                "output_mode": "buffered",
+                "allow_runtime_disable": False,
+                "max_violation_threshold": 0.95,
+                "host": "127.0.0.1",
+                "port": 8082,
+            },
+            "logging": {
+                "log_dir": str(data_dir / "logs"),
+                "level": "INFO",
+                "retention_days": 14,
+                "error_retention_days": 30,
+            },
+        }
+    )
+    return payload
 
 
 def init_command(  # noqa: PLR0913, PLR0917

@@ -13,12 +13,21 @@ from lai.db import SqliteDatabase, SqliteRuntimeConfigRepository
 from lai.domain.auth import ApiScope
 from lai.domain.guardrails import GuardrailConfig, GuardrailOutputMode
 from lai.domain.observability import AlertCategory, LoggingConfig
+from lai.domain.tenancy import OidcTenantConfig, OidcTenantMode
 from lai.domain.updates import UpdateConfig
 from tests.integration._helpers import (
     IntegrationHarness,
     configure_test_oidc,
     mint_auth_headers,
     open_services_harness,
+)
+from tests.integration._multitenant_fixtures import (
+    SHARED_CID,
+    TEST_AUD,
+    TEST_ISS,
+    TEST_JWKS,
+    TEST_OID,
+    MultiTenantJwtMint,
 )
 
 if TYPE_CHECKING:
@@ -285,3 +294,106 @@ async def test_tampered_sqlite_guardrail_override_rejected_at_boot(tmp_path: Pat
         assert len(sec_alerts) >= 1
     finally:
         await close_app_services(svc)
+
+
+async def test_delete_last_entra_tenant_and_empty_patch_persist_with_oidc_enabled(
+    tmp_path: Path,
+) -> None:
+    """Deleting/clearing the last Entra-only tenant with oidc_enabled=True persists cleanly."""
+    mint = MultiTenantJwtMint()
+    data_dir = tmp_path / "data"
+    entra_tenant = OidcTenantConfig(
+        tenant_id="customer-test",
+        mode=OidcTenantMode.SPN,
+        external=True,
+        issuer_url=TEST_ISS,
+        jwks_url=TEST_JWKS,
+        audiences=(TEST_AUD,),
+        allowed_subjects=(TEST_OID,),
+        allowed_client_ids=(SHARED_CID,),
+    )
+    settings = LaiSettings(
+        data_dir=data_dir,
+        models_dir=tmp_path / "models",
+        bin_dir=tmp_path / "bin",
+        auth_providers=("api_key", "oidc"),
+        oidc_enabled=True,
+        oidc_tenants=(entra_tenant,),
+        logging=LoggingConfig(
+            log_dir=data_dir / "logs",
+            enable_file_logs=False,
+            alert_cooldown_seconds=0.0,
+            alert_on_errors=True,
+        ),
+        guardrails=GuardrailConfig(enabled=False),
+    )
+
+    with mint.mock_jwks():
+        async with open_services_harness(settings) as h:
+            adm = await mint_auth_headers(h.svc, "entra-adm", (ApiScope.ADMIN,))
+            spn_hdrs = mint.customer_spn(prod=False, end_user_id="u1")
+            assert (await h.client.get("/v1/projects", headers=spn_hdrs)).status_code == S.OK
+
+            r_del = await h.client.delete(
+                "/v1/system/config/oidc/tenants/customer-test", headers=adm
+            )
+            assert r_del.status_code == S.OK
+            assert r_del.json() == {"id": "customer-test", "deleted": True}
+            await h.svc.alert_manager.flush()
+            assert not [
+                e
+                for e in h.svc.alert_manager.recent_alerts()
+                if e.category is AlertCategory.SECURITY_ALERT
+            ]
+            assert (await h.client.get("/v1/projects", headers=spn_hdrs)).status_code == (
+                S.UNAUTHORIZED
+            )
+            r_cfg = await h.client.get("/v1/system/config/oidc", headers=adm)
+            assert (r_cfg.status_code, r_cfg.json()["enabled"], r_cfg.json()["oidc_tenants"]) == (
+                S.OK,
+                False,
+                [],
+            )
+
+        restarted = await build_app_services(settings)
+        try:
+            assert (restarted.settings.oidc_tenants, restarted.settings.oidc_enabled) == ((), False)
+            await restarted.alert_manager.flush()
+            assert not [
+                e
+                for e in restarted.alert_manager.recent_alerts()
+                if e.category is AlertCategory.SECURITY_ALERT
+            ]
+        finally:
+            await close_app_services(restarted)
+
+        async with open_services_harness(settings) as h2:
+            adm2 = await mint_auth_headers(h2.svc, "entra-adm2", (ApiScope.ADMIN,))
+            r_put = await h2.client.put(
+                "/v1/system/config/oidc/tenants/customer-test",
+                headers=adm2,
+                json=entra_tenant.model_dump(mode="json"),
+            )
+            assert r_put.status_code == S.OK
+            assert (
+                await h2.client.get(
+                    "/v1/projects", headers=mint.customer_spn(prod=False, end_user_id="u1")
+                )
+            ).status_code == S.OK
+            r_clear = await h2.client.patch(
+                "/v1/system/config/oidc", headers=adm2, json={"oidc_tenants": []}
+            )
+            assert (
+                r_clear.status_code,
+                r_clear.json()["enabled"],
+                r_clear.json()["oidc_tenants"],
+            ) == (S.OK, False, [])
+
+        restarted2 = await build_app_services(settings)
+        try:
+            assert (restarted2.settings.oidc_tenants, restarted2.settings.oidc_enabled) == (
+                (),
+                False,
+            )
+        finally:
+            await close_app_services(restarted2)

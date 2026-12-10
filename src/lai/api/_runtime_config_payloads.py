@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from lai.api.schemas.system_config import ReloadSection
     from lai.config.settings import LaiSettings
 
@@ -86,6 +88,19 @@ def clear_legacy_oidc_scalar_fields(data: dict[str, object]) -> None:
         data[key] = []
 
 
+def disable_legacy_scalar_oidc(data: dict[str, object]) -> None:
+    """Disable legacy scalar OIDC flags so empty oidc_tenants never falls back to legacy probes."""
+    clear_legacy_oidc_scalar_fields(data)
+    data["oidc_enabled"] = False
+    raw_providers = data.get("auth_providers")
+    if isinstance(raw_providers, (list, tuple)):
+        data["auth_providers"] = [
+            provider
+            for provider in cast("Iterable[object]", raw_providers)
+            if not (isinstance(provider, str) and provider.strip().lower() == "oidc")
+        ]
+
+
 def _extract_alerting_payload(settings: LaiSettings) -> dict[str, object]:
     log_cfg = settings.logging
     return {
@@ -110,6 +125,8 @@ def _extract_oidc_payload(settings: LaiSettings) -> dict[str, object]:
         return {
             "oidc_tenants": [tenant.model_dump(mode="json") for tenant in settings.oidc_tenants]
         }
+    if not settings.uses_legacy_scalar_oidc():
+        return {"oidc_tenants": [], "oidc_enabled": False}
     payload: dict[str, object] = {
         key: list(getattr(settings, key))
         if isinstance(getattr(settings, key), tuple)
@@ -187,6 +204,8 @@ def _overlay_oidc_dict(merged: dict[str, object], payload: Mapping[str, object])
         raw_tenants = payload["oidc_tenants"]
         if raw_tenants and not has_legacy_keys:
             clear_legacy_oidc_scalar_fields(merged)
+        elif raw_tenants == [] and payload.get("oidc_enabled") is False and not has_legacy_keys:
+            disable_legacy_scalar_oidc(merged)
         merged["oidc_tenants"] = raw_tenants
     merged.update({key: payload[key] for key in _OIDC_KEYS if key in payload})
     if "oidc_audiences" in payload:

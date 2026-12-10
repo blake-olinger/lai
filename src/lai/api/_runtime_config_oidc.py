@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from lai.api._runtime_config_apply import apply_live_oidc, build_oidc_response
 from lai.api._runtime_config_sections import (
     clear_legacy_oidc_scalar_fields,
+    disable_legacy_scalar_oidc,
     enforce_oidc_boot_lock,
     extract_nonsecret_section_payload,
     validate_candidate_settings,
@@ -116,8 +117,12 @@ async def update_oidc_config(
         if any(getattr(body, field) is not None for field in _ALL_LEGACY_SCALAR_FIELDS):
             msg = "Cannot combine oidc_tenants with legacy scalar OIDC fields in the same request."
             raise ValidationFailedError(msg, details={"field": "oidc_tenants"})
-        clear_legacy_oidc_scalar_fields(data)
-        data["oidc_tenants"] = [tenant.model_dump() for tenant in body.oidc_tenants]
+        if body.oidc_tenants:
+            clear_legacy_oidc_scalar_fields(data)
+            data["oidc_tenants"] = [tenant.model_dump() for tenant in body.oidc_tenants]
+        else:
+            disable_legacy_scalar_oidc(data)
+            data["oidc_tenants"] = []
     else:
         _apply_legacy_scalar_oidc_patch(data, body)
 
@@ -175,6 +180,8 @@ async def delete_oidc_tenant(
 
     remaining = [tenant.model_dump() for tenant in current_tenants if tenant.tenant_id != tenant_id]
     data = services.settings.model_dump()
+    if not remaining:
+        disable_legacy_scalar_oidc(data)
     data["oidc_tenants"] = remaining
     await _commit_oidc_candidate(services, data, action="delete_tenant", tenant_id=tenant_id)
     return DeleteResponse(id=tenant_id, deleted=True)

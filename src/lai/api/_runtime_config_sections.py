@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from lai.api._runtime_config_payloads import (
     apply_section_override_dict,
     clear_legacy_oidc_scalar_fields,
+    disable_legacy_scalar_oidc,
     extract_nonsecret_section_payload,
 )
 from lai.config.settings import LaiSettings
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 __all__ = [
     "clear_legacy_oidc_scalar_fields",
     "clear_smtp_password_if_target_changed",
+    "disable_legacy_scalar_oidc",
     "enforce_edge_mode_boot_lock",
     "enforce_guardrail_boot_lock",
     "enforce_oidc_boot_lock",

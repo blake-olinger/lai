@@ -58,6 +58,13 @@ def test_cli_init_idempotent_and_force_overwrite(tmp_path: Path) -> None:
     assert "Config (wrote):" in res3.output
     assert "127.0.0.1" in cfg.read_text(encoding="utf-8")
 
+    res_non_loopback = runner.invoke(cli_app, [*args, "--host", "10.0.0.5", "--force"])
+    assert res_non_loopback.exit_code == 0, res_non_loopback.output
+    non_loopback_yaml = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert "edge_mode" not in non_loopback_yaml
+    loaded_non_loopback = load_settings(cfg)
+    assert (loaded_non_loopback.host, loaded_non_loopback.edge_mode) == ("10.0.0.5", None)
+
 
 async def _seed_expired_key(db_path: Path) -> None:
     expired = generate_api_key(
