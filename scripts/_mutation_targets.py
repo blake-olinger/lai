@@ -34,8 +34,10 @@ CRITICAL_MUTATION_TARGETS: tuple[str, ...] = (
     "src/lai/domain/tenancy.py",
     "src/lai/security/cloudflare.py",
     "src/lai/security/oidc_provider.py",
+    "src/lai/security/_oidc_matcher.py",
     "src/lai/security/api_key_provider.py",
     "src/lai/security/client_apps.py",
+    "src/lai/guardrails/_cache.py",
     "src/lai/guardrails/pipeline.py",
     "src/lai/guardrails/shieldgemma.py",
     "src/lai/tools/executor.py",
@@ -73,6 +75,7 @@ FULL_MUTATION_TARGETS: tuple[str, ...] = (
     "src/lai/db/client_app_repo.py",
     "src/lai/db/session_repo.py",
     "src/lai/db/file_repo.py",
+    "src/lai/inference/_preflight.py",
     "src/lai/updates/slot_manager.py",
 )
 
