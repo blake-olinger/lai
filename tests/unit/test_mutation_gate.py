@@ -265,7 +265,7 @@ def test_diff_base_skips_when_intersection_is_empty(
     monkeypatch.setattr(check_mutation, "REPO_ROOT", tmp_path)
 
     def _fake_changed(_ref: str) -> set[str]:
-        return {"README.md", "docs/deployment.md"}
+        return {"README.md", "docs/runbooks/README.md"}
 
     called: list[tuple[str, ...]] = []
 

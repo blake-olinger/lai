@@ -51,182 +51,77 @@ behind Cloudflare Named Tunnels or Nginx / Azure Application Gateway.
   `PUT`/`DELETE /v1/system/config/oidc/tenants/{tenant_id}`), and SHA-256-verified atomic wheel slot
   upgrades with WAL-safe SQLite backup and automatic rollback (`lai upgrade`).
 
-## Prerequisites & Installation (Linux / Ubuntu 24.04 or WSL2 Ubuntu)
+## Getting Started & Operational Runbooks
 
-- **Docker** + **Docker Compose v2** (runs identical local and CI verification via
-  `docker compose run --rm ci <task>` on Windows, macOS, or Linux)
-- **Ubuntu 24.04 LTS** (bare-metal, GCP `g2-standard-16` L4, Azure `Standard_NV36ads_A10_v5` A10, or
-  WSL2 Ubuntu) with [`uv`](https://docs.astral.sh/uv/) and **NVIDIA GPU + CUDA `>= 12.8` drivers**
-  for local `llama.cpp` GPU inference (`lai models setup` auto-selects CUDA `13.5` or `12.8`)
+LAI is documented through four sequential, verification-gated runbooks under
+[`docs/runbooks/`](docs/runbooks/README.md) covering local development, 24 GB cloud GPU deployment,
+edge/OIDC hardening, multi-tenant Microsoft Entra ID onboarding, and GUI/BFF integration:
 
-Enable git hooks and build the shared Ubuntu 24.04 validation container:
+| Runbook | Audience | What It Covers |
+| --- | --- | --- |
+| [**Runbook 1: Repo Admin & 24 GB GPU Server Bootstrap**](docs/runbooks/runbook_1_repo_admin_server_setup.md) | Platform / Infra Admin | Containerized CI gates, 24 GB Ubuntu 24.04 GPU VM provisioning on **GCP (`g2-standard-16` L4)** and **Azure (`Standard_NV36ads_A10_v5` A10)**, hardened FHS install (`install-ubuntu.sh`), `gemma4-26b-a4b-24gb` setup, live hardware E2E smoke tests, Day-2 hot-swaps, `lai upgrade`, and cost-safe VM stop/deallocation. |
+| [**Runbook 2: Server-Side External Environment Setup**](docs/runbooks/runbook_2_server_env_cloudflare_google.md) | Platform / SecOps Admin | Outbound Cloudflare Named Tunnel (`edge_mode: "cloudflare_tunnel"`, plus Nginx / Azure App Gateway `reverse_proxy` alternative), boot-pinned `allowed_oidc_issuers`, operator Google OIDC (`preset: "google"`), dynamic CORS, and Discord webhook + port-587 STARTTLS SMTP alerting. |
+| [**Runbook 3: Microsoft Entra ID & Multi-Tenant SPN Tie-In**](docs/runbooks/runbook_3_microsoft_entra_tenant_tie_in.md) | Platform Admin & Client Azure IAM Admin | Secret-free 2-App Entra ID `v2.0` Service Principal (`client_credentials`) tie-in (`mode: "spn"`, boot-locked `external: true`, dual-pinned `allowed_client_ids` + `allowed_subjects`, `role_scopes`), `<50ms` surgical tenant hot-swapping, tenant-scoped `lai apps create --tenant-id`, and a 1-page client Azure Admin intake worksheet. |
+| [**Runbook 4: Client-Facing GUI & BFF Integration**](docs/runbooks/runbook_4_gui_bff_app_integration.md) | GUI / BFF Engineering & Platform Operator | Two-tier MSAL token refresh, standard OpenAI `/v1` SDK wiring, mandatory `X-LAI-End-User-Id` sub-user isolation, two-tier quotas, `O(1)` stateful multi-turn sessions, buffered egress `lai_guardrail` & in-band `HTTP 200` error parsing, UTF-8 streaming uploads, guarded `client_tools`, and an automated multi-user acceptance suite. |
 
-```bash
-git config core.hooksPath .githooks
-docker compose build
-```
+### Minimal Local Verification & Dev Runtime
 
-For native Linux/WSL2 GPU runtime (`lai serve`, `test-hardware`, `e2e-smoke`), sync the host Python
-environment with `uv`:
+- **Containerized CI checks** (Linux, macOS, or Windows / WSL2 with Docker + Docker Compose v2):
+  enable repository hooks with `git config core.hooksPath .githooks`, build once with
+  `docker compose build`, and run `docker compose run --rm ci pre-commit` or `pre-push` — see
+  [CONTRIBUTING.md](CONTRIBUTING.md) and
+  [Runbook 1 (Stage 1)](docs/runbooks/runbook_1_repo_admin_server_setup.md#stage-1-local-workstation--containerized-ci-sanity-gate).
+- **Local Linux / WSL2 CUDA GPU runtime** (Ubuntu 24.04 + [`uv`](https://docs.astral.sh/uv/) +
+  NVIDIA CUDA `>= 12.8` drivers): copy `config/config.example.yaml` to `config/config.yaml`, then
+  initialize storage, mint an API key, download verified models/binaries, and start the server via
+  `uv run lai init`, `lai keys create`, `lai models setup`, and `lai serve` — see
+  [Runbook 1 (Stages 4–6)](docs/runbooks/runbook_1_repo_admin_server_setup.md) for full commands
+  and verification gates.
 
-```bash
-uv sync --locked
-```
+## Authentication & Multi-Tenancy Overview
 
-Copy the example configuration to customize settings:
+All protected endpoints accept `Authorization: Bearer <oidc_jwt>` (Google OIDC and/or `1..N`
+Microsoft Entra ID v2.0 tenants) or `Authorization: Bearer lai_sk_...`, failing closed at startup
+and runtime:
 
-```bash
-cp config/config.example.yaml config/config.yaml
-```
+- **Separated Human & M2M Tenants**: Configure human operator logins (`mode: "user"`, e.g. Google
+  `preset: "google"`) alongside external M2M BFF service principals (`mode: "spn"`, boot-locked
+  `external: true`) inside `oidc_tenants`, pinned by boot-locked `allowed_oidc_issuers`.
+- **Zero Server-Side OAuth Secrets**: LAI verifies RS256/ES256 JWTs statelessly against public
+  HTTPS JWKS endpoints and binds client-executed tools to `(tenant_id, oauth_client_id)`.
+- **Step-by-Step Setup & Lifecycle**: Follow
+  [Runbook 2](docs/runbooks/runbook_2_server_env_cloudflare_google.md) (Google OIDC),
+  [Runbook 3](docs/runbooks/runbook_3_microsoft_entra_tenant_tie_in.md) (Microsoft Entra ID SPN
+  tenants), [Runbook 4](docs/runbooks/runbook_4_gui_bff_app_integration.md) (BFF `X-LAI-End-User-Id`
+  integration), and [Client App & Project Lifecycle](docs/client-apps-and-projects.md) (day-to-day
+  tenant, app, project, and key administration).
 
-## Quickstart
+## Deployment Topologies
 
-1. **Initialize local storage, permissions (`0700`/`0600`), and SQLite v2 database**:
+LAI ships cloud-agnostic Linux systemd units (`deploy/systemd/`), boot-locked `edge_mode` profiles
+(`loopback_only`, `cloudflare_tunnel`, `reverse_proxy`), and ready-to-deploy configuration overlays:
 
-   ```bash
-   uv run lai init --config config/config.yaml
-   ```
-
-2. **Create an admin API key** (copy the one-time `lai_sk_...` secret):
-
-   ```bash
-   uv run lai keys create --config config/config.yaml --name "local-admin" --admin
-   uv run lai keys list --config config/config.yaml
-   ```
-
-3. **Download verified Linux `llama.cpp` CUDA binaries, GGUF models, and CPU FastEmbed ONNX cache**:
-
-   ```bash
-   uv run lai models setup --config config/config.yaml
-   ```
-
-   `lai models setup` verifies every `llama.cpp` release tarball and HuggingFace GGUF against pinned
-   SHA-256 digests, atomically activates `bin/llama/current/llama-server`, and pre-warms FastEmbed
-   into `models/fastembed` (pass `--skip-embeddings` to opt out).
-
-4. **Start the server** (Gemma 4 `:8081`, CPU ShieldGemma-2B `:8082`, FastAPI `:8400`):
-
-   ```bash
-   uv run lai serve --config config/config.yaml
-   ```
-
-5. **Verify with a quick API check**:
-
-   ```bash
-   # Unauthenticated liveness probe
-   curl -fsS http://127.0.0.1:8400/v1/health
-
-   # Create a project and stream-upload a log file
-   curl -fsS -X POST http://127.0.0.1:8400/v1/projects \
-     -H "Authorization: Bearer ${LAI_API_KEY}" \
-     -H "Content-Type: application/json" \
-     -d '{"name":"backend-logs","description":"Crash diagnostics"}'
-
-   curl -fsS -X POST "http://127.0.0.1:8400/v1/files/stream?project_id=prj_..." \
-     -H "Authorization: Bearer ${LAI_API_KEY}" \
-     -H "X-LAI-Filename: app.log" \
-     --data-binary "@app.log"
-
-   # OpenAI-compatible chat completion
-   curl -fsS -X POST http://127.0.0.1:8400/v1/chat/completions \
-     -H "Authorization: Bearer ${LAI_API_KEY}" \
-     -H "Content-Type: application/json" \
-     -H "X-LAI-Project-Id: prj_..." \
-     -H "X-LAI-Context-Mode: auto" \
-     -d '{"model":"gemma4-26b-a4b","messages":[{"role":"user","content":"Summarize the top errors"}],"stream":false}'
-   ```
-
-   When guardrails block an ingress prompt or buffered model response, the response includes
-   `X-LAI-Guardrail-Blocked: true`, `X-LAI-Guardrail-Policy: <policy>`, and
-   `X-LAI-Guardrail-Direction: ingress|egress` (and OpenAI responses/final SSE chunks also include
-   `lai_guardrail: {"blocked": true, "policy": "...", "direction": "..."}`).
-
-## Authentication & Multi-Tenancy
-
-All protected endpoints accept `Authorization: Bearer <oidc_jwt>` (Google OIDC and/or one or more
-Microsoft Entra ID v2.0 tenants) or `Authorization: Bearer lai_sk_...`. Configure multiple tenants
-natively via `allowed_oidc_issuers` and `oidc_tenants` (recommended best practice: separate human
-`mode: "user"` and M2M `mode: "spn"` entries):
-
-```yaml
-auth_providers:
-  - "api_key"
-  - "oidc"
-oidc_enabled: true
-allowed_oidc_issuers:
-  - "https://accounts.google.com"
-  - "https://login.microsoftonline.com/<ENTRA_TENANT_ID>/v2.0"
-
-oidc_tenants:
-  - tenant_id: "operator-google"
-    preset: "google" # Auto-populates Google issuer_url and jwks_url
-    mode: "user"
-    external: false
-    audiences: ["<GOOGLE_OAUTH_CLIENT_ID>"]
-    allowed_emails: ["operator@example.com"]
-    admin_emails: ["operator@example.com"]
-
-  - tenant_id: "customer-prod-spn"
-    mode: "spn" # M2M client_credentials; requires X-LAI-End-User-Id or OpenAI `user`
-    external: true # Boot-locked: strictly forbids ADMIN scope and admin_* allowlists
-    issuer_url: "https://login.microsoftonline.com/<ENTRA_TENANT_ID>/v2.0"
-    jwks_url: "https://login.microsoftonline.com/<ENTRA_TENANT_ID>/discovery/v2.0/keys"
-    audiences: ["api://<ENTRA_API_APP_ID>"]
-    allowed_subjects: ["<SPN_ENTERPRISE_APP_OID>"]
-    role_scopes:
-      LAI.Tools.Exec: ["tools:exec"]
-      LAI.Tools.Approve: ["tools:approve"]
-```
-
-Startup and runtime validation fail closed:
-
-- Every tenant requires HTTPS issuer/JWKS URLs (forbidding Entra multi-tenant `/common`,
-  `/organizations`, and `/consumers`), non-empty `audiences`, and mode-specific allowlists
-  (`mode="user"` requires `allowed_emails`/`allowed_domains`; `mode="spn"` requires
-  `allowed_subjects`/`allowed_client_ids`).
-- Public consumer email domains (`gmail.com`, `yahoo.com`, `outlook.com`, `icloud.com`,
-  `proton.me`, etc.) are rejected in `allowed_domains` — list individual accounts in
-  `allowed_emails` instead.
-- `mode: "hybrid"` classifies tokens as SPN (`is_spn: true`) provider-agnostically when
-  `idtyp == "app"` OR normalized `oid`/`sub` matches `allowed_subjects`.
-- Register secret-free OAuth client apps per tenant via `lai apps create --tenant-id <id>` — see
-  [Client App & Project Lifecycle](docs/client-apps-and-projects.md).
-
-## Deployment Topologies & Self-Upgrades
-
-LAI ships cloud-agnostic, production-hardened Linux systemd units (`deploy/systemd/`), boot-locked
-`edge_mode` overlays (`loopback_only`, `cloudflare_tunnel`, `reverse_proxy`), and ready-to-deploy
-24 GB GPU overlays:
-
-- **Dev (Docker Compose + Optional WSL2 Ubuntu GPU Host)**: Identical containerized verification via
-  `docker compose run --rm ci pre-commit`, `docker compose run --rm ci pre-push`, and
-  `docker compose run --rm ci ci-pr`; native Linux/WSL2 `uv` for CUDA inference and
-  `scripts/live_e2e_smoke.py` (with optional `LAI_E2E_SPN_TOKEN` / `LAI_E2E_SECOND_TENANT_TOKEN`
-  isolation checks).
-- **Test (Headless Ubuntu + Cloudflare Named Tunnel)**: `deploy/cloudflare/config.test.example.yaml`
-  with boot-locked `edge_mode: "cloudflare_tunnel"`, `trust_cloudflare_headers: true`,
-  `trusted_proxy_cidrs: []`, and `proxy_ip_header: "cf-connecting-ip"`.
-- **Prod 24 GB Dual-Cloud (GCP L4 & Azure `Standard_NV36ads_A10_v5`)**:
-  - `deploy/gcp/config.gcp-24gb.example.yaml`: GCP `g2-standard-16` NVIDIA L4 24 GB + Cloudflare
-    Named Tunnel + 3-tenant Google/Entra template + `gemma4-26b-a4b-24gb`.
-  - `deploy/azure/config.azure-24gb.example.yaml`: Azure `Standard_NV36ads_A10_v5` 24 GB A10 overlay
-    mirroring GCP (`cloudflare_tunnel` primary + documented `reverse_proxy` alternative for Nginx /
-    Azure Application Gateway).
-  - `deploy/azure/config.azure-prod.example.yaml`: Legacy single-tenant Entra ID + Nginx
-    (`edge_mode: "reverse_proxy"`).
-  - Atomic upgrades via `lai upgrade` with WAL-safe SQLite backup (protecting `v1 -> v2` upgrades)
-    and automatic health-checked rollback.
-
-See the [Deployment & Operations Guide](docs/deployment.md) for step-by-step instructions across all
-environments.
+- **Local Dev (`config/config.example.yaml`)**: `edge_mode: "loopback_only"` with 16 GB+ GPU
+  support (`gemma4-26b-a4b`).
+- **Headless Test (`deploy/cloudflare/config.test.example.yaml`)**: Ubuntu 24.04 behind an
+  outbound-only Cloudflare Named Tunnel (`edge_mode: "cloudflare_tunnel"`).
+- **24 GB Cloud GPU (`deploy/gcp/config.gcp-24gb.example.yaml` & `deploy/azure/config.azure-24gb.example.yaml`)**:
+  GCP `g2-standard-16` (NVIDIA L4) and Azure `Standard_NV36ads_A10_v5` (full NVIDIA A10) running
+  100%-GPU `gemma4-26b-a4b-24gb` (`cpu_moe_layers: 0`), two-tier quotas, Discord/SMTP crash &
+  security alerting, and atomic `lai upgrade` self-upgrades with WAL-safe SQLite rollback — see
+  [Runbooks 1–3](docs/runbooks/README.md) for complete walkthroughs.
 
 ## Documentation
 
+- **Deployment, Security & Integration Runbooks**: [docs/runbooks/README.md](docs/runbooks/README.md)
+  - [Runbook 1: Repo Admin & 24 GB GPU Server Bootstrap](docs/runbooks/runbook_1_repo_admin_server_setup.md)
+  - [Runbook 2: Cloudflare Tunnel, Google OIDC & Alerting](docs/runbooks/runbook_2_server_env_cloudflare_google.md)
+  - [Runbook 3: Microsoft Entra ID Multi-Tenant SPN Tie-In](docs/runbooks/runbook_3_microsoft_entra_tenant_tie_in.md)
+  - [Runbook 4: Client GUI & BFF Integration Requirements](docs/runbooks/runbook_4_gui_bff_app_integration.md)
+- **Client App & Project Lifecycle**: [docs/client-apps-and-projects.md](docs/client-apps-and-projects.md)
 - **Interactive API Reference**: [https://blake-olinger.github.io/lai/](https://blake-olinger.github.io/lai/)
 - **Markdown API Reference**: [docs/api-reference.md](docs/api-reference.md)
 - **OpenAPI 3.1 Schema**: [openapi.json](openapi.json)
-- **Deployment & Operations Guide**: [docs/deployment.md](docs/deployment.md)
-- **Client App & Project Lifecycle**: [docs/client-apps-and-projects.md](docs/client-apps-and-projects.md)
 - **Security Policy**: [SECURITY.md](SECURITY.md)
 - **Releases & Release Notes**: [GitHub Releases](https://github.com/blake-olinger/lai/releases)
 - **Contributing Guide**: [CONTRIBUTING.md](CONTRIBUTING.md)
