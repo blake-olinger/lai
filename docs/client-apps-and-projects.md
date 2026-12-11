@@ -85,7 +85,9 @@ prevents cross-coworker data or RAG bleed by deriving an isolated per-end-user p
 #### Step 1: Create the OAuth 2.0 Client ID / SPN in Your Identity Provider
 
 Provision a dedicated Client ID (or Entra Enterprise App SPN) in **Microsoft Entra ID** or **Google
-Cloud Console**. See the [Deployment Guide](deployment.md) for detailed IdP setup steps.
+Cloud Console**. See [Runbook 2: Cloudflare Tunnel, Google OIDC & Alerting](runbooks/runbook_2_server_env_cloudflare_google.md)
+and [Runbook 3: Microsoft Entra ID Multi-Tenant SPN Tie-In](runbooks/runbook_3_microsoft_entra_tenant_tie_in.md)
+for detailed IdP setup steps.
 
 #### Step 2: Allow the Tenant / Client ID in `/etc/lai/config.yaml` or via Surgical PUT
 

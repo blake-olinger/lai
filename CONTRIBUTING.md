@@ -153,5 +153,5 @@ docker compose run --rm ci ci-pr
   `deploy/cloudflared/config.yml`).
 - Update unit/integration tests and regenerate `openapi.json` + `docs/api-reference.md` in the same
   PR whenever API behavior changes.
-- Update public guides under `docs/` (`docs/deployment.md`, `docs/client-apps-and-projects.md`)
+- Update public guides under `docs/` (`docs/runbooks/`, `docs/client-apps-and-projects.md`)
   when CLI subcommands, lifecycle workflows, or configuration options change.
